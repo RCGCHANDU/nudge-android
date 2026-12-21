@@ -214,7 +214,7 @@ object NaturalLanguageParser {
         }
 
         // 5. Absolute date + time if no relative time matched
-        if (targetDateTime == null) {
+        val resolvedDateTime: ZonedDateTime = targetDateTime ?: run {
             var explicitDate: LocalDate? = null
             var defaultPartTime: LocalTime? = recurrenceHintTime
 
@@ -288,7 +288,7 @@ object NaturalLanguageParser {
                 }
             }
 
-            targetDateTime = when {
+            var candidateDateTime: ZonedDateTime = when {
                 explicitDate != null && explicitTime != null -> {
                     val candidate = ZonedDateTime.of(explicitDate, explicitTime, now.zone)
                     if (!candidate.isAfter(now)) {
@@ -322,18 +322,19 @@ object NaturalLanguageParser {
 
             // Ensure recurring rules land on a weekday when requested
             if (repeatRule == RepeatRule.WEEKDAYS) {
-                while (targetDateTime.dayOfWeek == DayOfWeek.SATURDAY ||
-                    targetDateTime.dayOfWeek == DayOfWeek.SUNDAY
+                while (candidateDateTime.dayOfWeek == DayOfWeek.SATURDAY ||
+                    candidateDateTime.dayOfWeek == DayOfWeek.SUNDAY
                 ) {
-                    targetDateTime = targetDateTime.plusDays(1)
+                    candidateDateTime = candidateDateTime.plusDays(1)
                 }
             }
+            candidateDateTime
         }
 
         val cleanedTitle = cleanTitle(working).ifBlank { input }
         return ParsedReminder(
             title = cleanedTitle,
-            triggerAtMillis = targetDateTime.toInstant().toEpochMilli(),
+            triggerAtMillis = resolvedDateTime.toInstant().toEpochMilli(),
             urgency = urgency,
             proofType = proofType,
             requiredSteps = requiredSteps,
