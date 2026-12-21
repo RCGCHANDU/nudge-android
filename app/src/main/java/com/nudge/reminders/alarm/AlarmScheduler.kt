@@ -70,6 +70,13 @@ object AlarmScheduler {
         followUpIntent.cancel()
     }
 
+    private fun cancelPrimary(context: Context, reminderId: String) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val primaryIntent = buildPendingIntent(context, reminderId, isFollowUp = false)
+        alarmManager.cancel(primaryIntent)
+        primaryIntent.cancel()
+    }
+
     fun cancel(context: Context, reminderId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val primaryIntent = buildPendingIntent(context, reminderId, isFollowUp = false)
@@ -90,41 +97,54 @@ object AlarmScheduler {
         val now = System.currentTimeMillis()
         var overdueIndex = 0
 
-        repo.getAll()
-            .filter { !it.isCompleted }
-            .forEach { reminder ->
-                if (reminder.triggerAtMillis >= now) {
-                    val target = maxOf(reminder.triggerAtMillis, now + 1_000L)
-                    scheduleInternal(context, reminder.id, target, isFollowUp = false)
-                } else {
-                    val overdueMs = now - reminder.triggerAtMillis
-                    val isRecent = overdueMs <= STALE_OVERDUE_WINDOW_MS
-                    val isUrgent = reminder.urgency == UrgencyLevel.URGENT
-                    if (!isRecent && !isUrgent) {
+        repo.getAll().forEach { reminder ->
+            if (reminder.isCompleted) {
+                cancel(context, reminder.id)
+                return@forEach
+            }
+
+            if (reminder.triggerAtMillis >= now) {
+                cancelFollowUp(context, reminder.id)
+                val target = maxOf(reminder.triggerAtMillis, now + 1_000L)
+                scheduleInternal(context, reminder.id, target, isFollowUp = false)
+            } else {
+                val overdueMs = now - reminder.triggerAtMillis
+                val isRecent = overdueMs <= STALE_OVERDUE_WINDOW_MS
+                val isUrgent = reminder.urgency == UrgencyLevel.URGENT
+                if (!isRecent && !isUrgent) {
+                    cancelPrimary(context, reminder.id)
+                    cancelFollowUp(context, reminder.id)
+                    return@forEach
+                }
+
+                val isFollowUp = reminder.followUpCount > 0
+                if (isFollowUp) {
+                    if (!reminder.escalationEnabled) {
+                        cancelPrimary(context, reminder.id)
+                        cancelFollowUp(context, reminder.id)
                         return@forEach
                     }
-
-                    val isFollowUp = reminder.followUpCount > 0
-                    if (isFollowUp) {
-                        if (!reminder.escalationEnabled) {
-                            return@forEach
-                        }
-                        val priorDelay = EscalationEngine.nextFollowUpDelayMinutes(
-                            stage = reminder.escalationStage,
-                            urgency = reminder.urgency,
-                            followUpCount = (reminder.followUpCount - 1).coerceAtLeast(0),
-                            calmFollowUpMinutes = settings.calmFollowUpMinutes
-                        )
-                        if (priorDelay == null) {
-                            return@forEach
-                        }
+                    val priorDelay = EscalationEngine.nextFollowUpDelayMinutes(
+                        stage = reminder.escalationStage,
+                        urgency = reminder.urgency,
+                        followUpCount = (reminder.followUpCount - 1).coerceAtLeast(0),
+                        calmFollowUpMinutes = settings.calmFollowUpMinutes
+                    )
+                    if (priorDelay == null) {
+                        cancelPrimary(context, reminder.id)
+                        cancelFollowUp(context, reminder.id)
+                        return@forEach
                     }
-
-                    val target = now + INITIAL_OVERDUE_DELAY_MS + overdueIndex * OVERDUE_STAGGER_STEP_MS
-                    overdueIndex += 1
-                    scheduleInternal(context, reminder.id, target, isFollowUp = isFollowUp)
+                    cancelPrimary(context, reminder.id)
+                } else {
+                    cancelFollowUp(context, reminder.id)
                 }
+
+                val target = now + INITIAL_OVERDUE_DELAY_MS + overdueIndex * OVERDUE_STAGGER_STEP_MS
+                overdueIndex += 1
+                scheduleInternal(context, reminder.id, target, isFollowUp = isFollowUp)
             }
+        }
     }
 
     private fun scheduleInternal(

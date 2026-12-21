@@ -247,6 +247,59 @@ object ProofPhotoStore {
         }
     }
 
+    /**
+     * Deletes orphaned `.jpg` files in `filesDir/proof_history` that are not listed in
+     * [referencedPaths] and are older than [minAgeMillis]. Returns the number of files deleted.
+     */
+    fun pruneUnreferenced(
+        context: Context,
+        referencedPaths: Set<String>,
+        minAgeMillis: Long = 60_000L
+    ): Int {
+        return try {
+            val dir = historyDir(context)
+            if (!dir.exists() || !dir.isDirectory) return 0
+
+            val normalizedReferenced = HashSet<String>(referencedPaths.size * 2)
+            for (raw in referencedPaths) {
+                if (raw.isBlank()) continue
+                normalizedReferenced.add(raw)
+                try {
+                    normalizedReferenced.add(File(raw).canonicalPath)
+                } catch (_: Exception) {
+                    // Keep raw path fallback.
+                }
+            }
+
+            val safeMinAge = minAgeMillis.coerceAtLeast(0L)
+            val now = System.currentTimeMillis()
+            var deleted = 0
+
+            for (file in dir.listFiles().orEmpty()) {
+                if (!file.isFile || !file.name.endsWith(".jpg", ignoreCase = true)) continue
+                if (safeMinAge > 0L) {
+                    val lastMod = file.lastModified()
+                    if (lastMod <= 0L || now - lastMod < safeMinAge) continue
+                }
+                val absPath = file.absolutePath
+                val canonPath = try {
+                    file.canonicalPath
+                } catch (_: Exception) {
+                    absPath
+                }
+                if (absPath in normalizedReferenced || canonPath in normalizedReferenced) {
+                    continue
+                }
+                if (file.delete()) {
+                    deleted++
+                }
+            }
+            deleted
+        } catch (_: Exception) {
+            0
+        }
+    }
+
     private fun deleteIfInCacheProofs(context: Context, sourceFile: File) {
         try {
             val cacheProofsDir = File(context.applicationContext.cacheDir, CACHE_PROOFS_DIR_NAME)

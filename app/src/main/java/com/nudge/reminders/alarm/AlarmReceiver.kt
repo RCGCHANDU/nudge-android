@@ -224,7 +224,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 calmFollowUpMinutes = settings.calmFollowUpMinutes
             )
             if (suppressForQuietHours) {
-                if (nextDelay != null) {
+                if (nextDelay != null || isFollowUp) {
                     val latest = repo.getById(reminder.id)
                     if (latest != null && !latest.isCompleted && latest.escalationEnabled) {
                         val morningMillis = EscalationEngine.nextQuietHoursEndMillis(now, settings)

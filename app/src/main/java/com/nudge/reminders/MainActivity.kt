@@ -551,10 +551,10 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
 
-        // Share-to-Nudge (text/plain)
+        // Share-to-Nudge (text/plain, supporting both String and Spanned/CharSequence extras)
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+            val sharedSubject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
             intent.action = null
             intent.removeExtra(Intent.EXTRA_TEXT)
             intent.removeExtra(Intent.EXTRA_SUBJECT)
@@ -562,6 +562,7 @@ class MainActivity : ComponentActivity() {
                 showSettings = false
                 replayingOnboarding = false
                 viewModel.completeOnboarding()
+                closeHomeProofDialog()
                 viewModel.closeDetail()
                 viewModel.closeSearch()
                 viewModel.selectTab(ReminderTab.TODAY)
@@ -577,6 +578,7 @@ class MainActivity : ComponentActivity() {
             showSettings = false
             replayingOnboarding = false
             viewModel.completeOnboarding()
+            closeHomeProofDialog()
             viewModel.closeDetail()
             viewModel.closeSearch()
             viewModel.selectTab(ReminderTab.TODAY)
@@ -590,6 +592,7 @@ class MainActivity : ComponentActivity() {
             showSettings = false
             replayingOnboarding = false
             viewModel.completeOnboarding()
+            closeHomeProofDialog()
             viewModel.closeDetail()
             viewModel.closeSearch()
             viewModel.selectTab(ReminderTab.TODAY)
@@ -604,6 +607,7 @@ class MainActivity : ComponentActivity() {
             showSettings = false
             replayingOnboarding = false
             viewModel.completeOnboarding()
+            closeHomeProofDialog()
             viewModel.openDetail(breakdownId)
         }
     }

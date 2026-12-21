@@ -106,6 +106,20 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusNotice = MutableStateFlow<StatusNotice?>(null)
     val statusNotice: StateFlow<StatusNotice?> = _statusNotice.asStateFlow()
 
+    init {
+        viewModelScope.launch {
+            val referencedPaths = repo.getAll()
+                .mapNotNull { it.proofPhotoPath?.takeIf { path -> path.isNotBlank() } }
+                .toSet()
+            val pruned = withContext(Dispatchers.IO) {
+                ProofPhotoStore.pruneUnreferenced(getApplication(), referencedPaths)
+            }
+            if (pruned > 0) {
+                _photoHistoryRevision.value += 1
+            }
+        }
+    }
+
     fun selectTab(tab: ReminderTab) {
         _selectedTab.value = tab
     }
@@ -355,8 +369,12 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onCheckTapped(reminder: Reminder) {
         if (reminder.isCompleted) {
+            val oldPhotoPath = reminder.proofPhotoPath
             val reopened = repo.reopen(reminder.id) ?: return
             AlarmScheduler.schedule(getApplication(), reopened)
+            if (!oldPhotoPath.isNullOrBlank()) {
+                deleteUnreferencedProofPhotosAsync(listOf(oldPhotoPath))
+            }
             refreshWidgets()
             emitStatus("Reopened \"${reopened.title}\"")
             return
@@ -763,22 +781,62 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearStatusNotice(noticeId: Long) {
-        if (_statusNotice.value?.id == noticeId) {
+        val current = _statusNotice.value
+        if (current?.id == noticeId) {
             _statusNotice.value = null
+            cleanupDiscardedNoticePhotos(current)
         }
     }
 
     fun clearCurrentStatusNotice() {
-        _statusNotice.value = null
+        val current = _statusNotice.value
+        if (current != null) {
+            _statusNotice.value = null
+            cleanupDiscardedNoticePhotos(current)
+        }
     }
 
     private fun emitStatus(message: String, undoAction: UndoAction? = null) {
+        val previous = _statusNotice.value
         val id = nextNoticeId++
         _statusNotice.value = StatusNotice(
             id = id,
             message = message,
             undoAction = undoAction
         )
+        if (previous != null) {
+            cleanupDiscardedNoticePhotos(previous)
+        }
+    }
+
+    private fun cleanupDiscardedNoticePhotos(notice: StatusNotice?) {
+        val action = notice?.undoAction ?: return
+        val candidatePaths = when (action) {
+            is UndoAction.RestoreDeleted -> listOfNotNull(action.reminder.proofPhotoPath)
+            is UndoAction.RestoreCleared -> action.items.mapNotNull { it.proofPhotoPath }
+            is UndoAction.UndoComplete -> emptyList()
+        }
+        deleteUnreferencedProofPhotosAsync(candidatePaths)
+    }
+
+    private fun deleteUnreferencedProofPhotosAsync(candidatePaths: List<String>) {
+        val nonBlankCandidates = candidatePaths.filter { it.isNotBlank() }.distinct()
+        if (nonBlankCandidates.isEmpty()) return
+
+        val currentlyReferenced = repo.getAll()
+            .mapNotNull { it.proofPhotoPath?.takeIf { path -> path.isNotBlank() } }
+            .toSet()
+        val toDelete = nonBlankCandidates.filterNot { it in currentlyReferenced }
+        if (toDelete.isEmpty()) return
+
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                toDelete.forEach { path ->
+                    ProofPhotoStore.deletePhoto(path)
+                }
+            }
+            _photoHistoryRevision.value += 1
+        }
     }
 
     private fun updateOverrides(next: DraftOverrides) {
