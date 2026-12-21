@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Nudge" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#151816</item>
+    </style>
+</resources>

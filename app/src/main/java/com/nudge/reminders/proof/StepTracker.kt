@@ -10,57 +10,80 @@ import kotlin.math.sqrt
 
 /**
  * Counts steps for Step Proof.
- * Prefers Sensor.TYPE_STEP_DETECTOR and gracefully falls back to a peak-filtered accelerometer
- * so it still works when ACTIVITY_RECOGNITION isn't granted or a device lacks a step sensor.
+ * Prefers Sensor.TYPE_STEP_DETECTOR and gracefully falls back to a time-normalized
+ * peak-filtered accelerometer so it still works when ACTIVITY_RECOGNITION isn't granted
+ * or a device lacks a hardware step sensor.
  */
 class StepTracker(
     context: Context,
     private val onStepChanged: (count: Int, usingFallback: Boolean) -> Unit
 ) : SensorEventListener {
 
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private var activeSensor: Sensor? = null
     private var usingFallback = false
     private var running = false
     private var stepCount = 0
 
     // Accelerometer fallback state
-    private var gravity = 9.81f
+    private var gravity = DEFAULT_GRAVITY
+    private var gravityInitialized = false
+    private var lastEventTimestampNs = 0L
     private var lastStepTimestampMs = 0L
 
-    fun start(preferDetector: Boolean) {
+    val isRunning: Boolean
+        get() = running
+
+    fun start(preferDetector: Boolean, initialCount: Int = 0) {
         if (running) return
-        val detector = if (preferDetector) {
-            sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-        } else {
-            null
-        }
-        if (detector != null) {
-            activeSensor = detector
-            usingFallback = false
-            running = sensorManager.registerListener(this, detector, SensorManager.SENSOR_DELAY_UI)
-        }
-        if (!running) {
-            val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-            if (accel != null) {
-                activeSensor = accel
-                usingFallback = true
-                running = sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
+        val manager = sensorManager
+        resetInternalState(initialCount.coerceAtLeast(0))
+
+        if (manager != null) {
+            val detector = if (preferDetector) {
+                manager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+            } else {
+                null
             }
+            if (detector != null) {
+                val registered = manager.registerListener(this, detector, SensorManager.SENSOR_DELAY_UI)
+                if (registered) {
+                    activeSensor = detector
+                    usingFallback = false
+                    running = true
+                }
+            }
+            if (!running) {
+                val accel = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                if (accel != null) {
+                    val registered = manager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
+                    if (registered) {
+                        activeSensor = accel
+                        usingFallback = true
+                        running = true
+                    }
+                }
+            }
+        }
+
+        if (!running) {
+            activeSensor = null
+            usingFallback = true
         }
         onStepChanged(stepCount, usingFallback)
     }
 
     fun stop() {
         if (running) {
-            sensorManager.unregisterListener(this)
+            sensorManager?.unregisterListener(this)
             running = false
             activeSensor = null
         }
+        resetInternalState(0)
     }
 
     fun reset() {
-        stepCount = 0
+        resetInternalState(0)
         onStepChanged(stepCount, usingFallback)
     }
 
@@ -73,15 +96,35 @@ class StepTracker(
                 }
             }
             Sensor.TYPE_ACCELEROMETER -> {
+                if (event.values.size < 3) return
                 val x = event.values[0]
                 val y = event.values[1]
                 val z = event.values[2]
                 val magnitude = sqrt(x * x + y * y + z * z)
-                gravity = gravity * 0.85f + magnitude * 0.15f
+
+                if (!gravityInitialized) {
+                    gravity = magnitude
+                    gravityInitialized = true
+                    lastEventTimestampNs = event.timestamp
+                    return
+                }
+
+                val rawDtSec = (event.timestamp - lastEventTimestampNs) / 1_000_000_000f
+                lastEventTimestampNs = event.timestamp
+                val dtSec = rawDtSec.coerceIn(MIN_DT_SEC, MAX_DT_SEC)
+
+                // Time-normalized RC low-pass filter so cutoff (~0.35 Hz) is consistent at 50-200 Hz.
+                val alpha = dtSec / (GRAVITY_TIME_CONSTANT_SEC + dtSec)
+                gravity += alpha * (magnitude - gravity)
+
                 val delta = abs(magnitude - gravity)
-                val now = System.currentTimeMillis()
-                if (delta > 2.4f && now - lastStepTimestampMs > 360L) {
-                    lastStepTimestampMs = now
+                val nowMs = event.timestamp / 1_000_000L
+                val enoughTimeElapsed = lastStepTimestampMs == 0L ||
+                    nowMs < lastStepTimestampMs ||
+                    (nowMs - lastStepTimestampMs) > MIN_STEP_INTERVAL_MS
+
+                if (delta > STEP_DELTA_THRESHOLD && enoughTimeElapsed) {
+                    lastStepTimestampMs = nowMs
                     stepCount += 1
                     onStepChanged(stepCount, true)
                 }
@@ -90,4 +133,21 @@ class StepTracker(
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    private fun resetInternalState(initialSteps: Int) {
+        stepCount = initialSteps
+        gravity = DEFAULT_GRAVITY
+        gravityInitialized = false
+        lastEventTimestampNs = 0L
+        lastStepTimestampMs = 0L
+    }
+
+    private companion object {
+        const val DEFAULT_GRAVITY = 9.81f
+        const val GRAVITY_TIME_CONSTANT_SEC = 0.45f
+        const val MIN_DT_SEC = 0.001f
+        const val MAX_DT_SEC = 0.25f
+        const val STEP_DELTA_THRESHOLD = 2.2f
+        const val MIN_STEP_INTERVAL_MS = 380L
+    }
 }

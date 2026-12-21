@@ -22,52 +22,87 @@ class AlarmReceiver : BroadcastReceiver() {
         val repo = ReminderRepository.getInstance(context)
         val existing = repo.getById(reminderId) ?: return
         if (existing.isCompleted) return
+        if (isFollowUp && !existing.escalationEnabled) return
 
-        val effectiveStage = if (isFollowUp) {
-            EscalationEngine.nextStage(existing.escalationStage)
-        } else {
-            maxOf(
-                existing.escalationStage,
-                EscalationEngine.initialStage(existing.urgency, existing.proofType)
+        val reminder = repo.update(reminderId) { current ->
+            if (current.isCompleted || (isFollowUp && !current.escalationEnabled)) {
+                return@update current
+            }
+            val effectiveStage = if (isFollowUp) {
+                EscalationEngine.nextStage(current.escalationStage)
+            } else {
+                maxOf(
+                    current.escalationStage,
+                    EscalationEngine.initialStage(current.urgency, current.proofType)
+                )
+            }
+            current.copy(
+                escalationStage = effectiveStage,
+                followUpCount = if (isFollowUp) current.followUpCount else 0
             )
-        }
-        val reminder = repo.setEscalationStage(reminderId, effectiveStage) ?: existing
+        } ?: return
+
+        if (reminder.isCompleted) return
+        if (isFollowUp && !reminder.escalationEnabled) return
 
         val useFullScreen = EscalationEngine.shouldLaunchFullScreen(
             stage = reminder.escalationStage,
             urgency = reminder.urgency,
             proofType = reminder.proofType
         )
+        val canFullScreen = AlarmScheduler.canUseFullScreenIntent(context)
 
         val channelId = when {
-            useFullScreen -> NotificationChannels.CHANNEL_URGENT
+            useFullScreen && canFullScreen -> NotificationChannels.CHANNEL_URGENT
+            useFullScreen -> NotificationChannels.CHANNEL_URGENT_FALLBACK
             reminder.escalationStage >= EscalationEngine.STAGE_FOLLOW_UP -> NotificationChannels.CHANNEL_FOLLOWUP
             else -> NotificationChannels.CHANNEL_CALM
         }
 
         val notificationId = NotificationChannels.notificationIdFor(reminder.id)
+        val baseRequestCode = (reminder.id.hashCode() and 0x0FFFFFFF) * 8
 
         val alertIntent = Intent(context, AlarmAlertActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
+            putExtra(AlarmScheduler.EXTRA_SHOULD_RING, useFullScreen)
+            putExtra(AlarmScheduler.EXTRA_TEST_MODE, false)
         }
         val alertPendingIntent = PendingIntent.getActivity(
             context,
-            notificationId + 10,
+            baseRequestCode + 1,
             alertIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val doneIntent = Intent(context, ReminderActionReceiver::class.java).apply {
-            action = ReminderActionReceiver.ACTION_DONE
+        val quietContentIntent = Intent(context, AlarmAlertActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
+            putExtra(AlarmScheduler.EXTRA_SHOULD_RING, false)
+            putExtra(AlarmScheduler.EXTRA_TEST_MODE, false)
         }
-        val donePendingIntent = PendingIntent.getBroadcast(
+        val quietContentPendingIntent = PendingIntent.getActivity(
             context,
-            notificationId + 20,
-            doneIntent,
+            baseRequestCode + 2,
+            quietContentIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val donePendingIntent = if (reminder.proofType != ProofType.NONE) {
+            // Launch AlarmAlertActivity directly to avoid Android 12+ notification trampoline blocks.
+            alertPendingIntent
+        } else {
+            val doneIntent = Intent(context, ReminderActionReceiver::class.java).apply {
+                action = ReminderActionReceiver.ACTION_DONE
+                putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
+            }
+            PendingIntent.getBroadcast(
+                context,
+                baseRequestCode + 3,
+                doneIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val snoozeIntent = Intent(context, ReminderActionReceiver::class.java).apply {
             action = ReminderActionReceiver.ACTION_SNOOZE
@@ -75,7 +110,7 @@ class AlarmReceiver : BroadcastReceiver() {
         }
         val snoozePendingIntent = PendingIntent.getBroadcast(
             context,
-            notificationId + 30,
+            baseRequestCode + 4,
             snoozeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -86,7 +121,7 @@ class AlarmReceiver : BroadcastReceiver() {
         }
         val breakdownPendingIntent = PendingIntent.getActivity(
             context,
-            notificationId + 40,
+            baseRequestCode + 5,
             breakdownIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -108,14 +143,15 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         val doneLabel = if (reminder.proofType != ProofType.NONE) "Prove & done" else "Done"
+        val contentPendingIntent = if (useFullScreen) alertPendingIntent else quietContentPendingIntent
 
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(reminder.title)
             .setContentText(bodyText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
-            .setContentIntent(alertPendingIntent)
-            .setAutoCancel(reminder.proofType == ProofType.NONE)
+            .setContentIntent(contentPendingIntent)
+            .setAutoCancel(reminder.proofType == ProofType.NONE && !useFullScreen)
             .setOngoing(useFullScreen)
             .setCategory(if (useFullScreen) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
             .setPriority(
@@ -142,14 +178,30 @@ class AlarmReceiver : BroadcastReceiver() {
             // POST_NOTIFICATIONS not granted yet.
         }
 
-        // Schedule next escalation step if enabled and not yet at max stage.
+        // Schedule next escalation step if enabled and not yet capped.
         if (reminder.escalationEnabled) {
             val nextDelay = EscalationEngine.nextFollowUpDelayMinutes(
                 stage = reminder.escalationStage,
-                urgency = reminder.urgency
+                urgency = reminder.urgency,
+                followUpCount = reminder.followUpCount
             )
             if (nextDelay != null) {
-                AlarmScheduler.scheduleFollowUp(context, reminder, nextDelay)
+                val updated = repo.update(reminder.id) { current ->
+                    if (current.isCompleted || !current.escalationEnabled) {
+                        current
+                    } else {
+                        current.copy(followUpCount = current.followUpCount + 1)
+                    }
+                }
+                if (updated != null && !updated.isCompleted && updated.escalationEnabled) {
+                    AlarmScheduler.scheduleFollowUp(context, updated, nextDelay)
+                }
+            } else if (isFollowUp) {
+                // Mark the follow-up chain exhausted so reboot recovery won't re-fire it.
+                repo.update(reminder.id) { current ->
+                    if (current.isCompleted) current
+                    else current.copy(followUpCount = current.followUpCount + 1)
+                }
             }
         }
     }

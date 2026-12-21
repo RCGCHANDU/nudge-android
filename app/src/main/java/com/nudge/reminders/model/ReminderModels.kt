@@ -1,5 +1,7 @@
 package com.nudge.reminders.model
 
+import java.time.LocalTime
+
 enum class UrgencyLevel(val label: String) {
     CALM("Calm"),
     URGENT("Urgent")
@@ -42,8 +44,17 @@ data class Reminder(
     val isCompleted: Boolean = false,
     val completedAtMillis: Long? = null,
     val lastProofNote: String? = null,
-    val createdAtMillis: Long = System.currentTimeMillis()
-)
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val anchorHour: Int? = null,
+    val anchorMinute: Int? = null,
+    val followUpCount: Int = 0
+) {
+    fun anchorLocalTime(): LocalTime? {
+        val h = anchorHour ?: return null
+        val m = anchorMinute ?: return null
+        return if (h in 0..23 && m in 0..59) LocalTime.of(h, m) else null
+    }
+}
 
 data class ParsedReminder(
     val title: String,

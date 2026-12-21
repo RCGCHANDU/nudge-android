@@ -3,7 +3,6 @@ package com.nudge.reminders.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.nudge.reminders.AlarmAlertActivity
 import com.nudge.reminders.data.ReminderRepository
 import com.nudge.reminders.model.ProofType
 
@@ -13,21 +12,22 @@ class ReminderActionReceiver : BroadcastReceiver() {
         val reminderId = intent.getStringExtra(AlarmScheduler.EXTRA_REMINDER_ID) ?: return
         val repo = ReminderRepository.getInstance(context)
         val reminder = repo.getById(reminderId) ?: return
+        if (reminder.isCompleted) {
+            AlarmScheduler.cancel(context, reminderId)
+            return
+        }
 
         when (intent.action) {
             ACTION_DONE -> {
                 if (reminder.proofType != ProofType.NONE) {
-                    val alertIntent = Intent(context, AlarmAlertActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminderId)
-                    }
-                    context.startActivity(alertIntent)
-                } else {
-                    val nextOccurrence = repo.markCompleted(reminderId)
-                    AlarmScheduler.cancel(context, reminderId)
-                    if (nextOccurrence != null) {
-                        AlarmScheduler.schedule(context, nextOccurrence)
-                    }
+                    // Proof reminders launch AlarmAlertActivity directly from the notification
+                    // action via PendingIntent.getActivity (no broadcast trampoline).
+                    return
+                }
+                val nextOccurrence = repo.markCompleted(reminderId)
+                AlarmScheduler.cancel(context, reminderId)
+                if (nextOccurrence != null) {
+                    AlarmScheduler.schedule(context, nextOccurrence)
                 }
             }
             ACTION_SNOOZE -> {

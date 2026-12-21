@@ -2,9 +2,14 @@ package com.nudge.reminders
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -21,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.nudge.reminders.alarm.AlarmScheduler
@@ -40,28 +46,77 @@ class MainActivity : ComponentActivity() {
 
     private var notificationsAllowed by mutableStateOf(true)
     private var exactAlarmsAllowed by mutableStateOf(true)
+    private var fullScreenIntentAllowed by mutableStateOf(true)
+    private var previousExactAlarmsAllowed: Boolean? = null
+
+    private var nfcSupported by mutableStateOf(false)
+    private var nfcEnabled by mutableStateOf(false)
+    private var nfcMismatchMessage by mutableStateOf<String?>(null)
+    private var isResumedState = false
+    private var isNfcReceiverRegistered = false
+
     private var pendingPhotoFilePath by mutableStateOf<String?>(null)
     private var capturedPhotoFilePath by mutableStateOf<String?>(null)
-    private var pendingPhotoReminder: Reminder? = null
+    private var pendingPhotoReminderId: String? = null
     private var stepCount by mutableIntStateOf(0)
     private var usingStepFallback by mutableStateOf(false)
     private var activeStepReminderId: String? = null
+    private var resumeTick by mutableIntStateOf(0)
 
     private lateinit var stepTracker: StepTracker
+
+    private val nfcStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == NfcAdapter.ACTION_ADAPTER_STATE_CHANGED) {
+                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF)
+                nfcSupported = NfcHelper.isSupported(this@MainActivity)
+                nfcEnabled = state == NfcAdapter.STATE_ON
+                updateNfcForegroundDispatch()
+            }
+        }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         notificationsAllowed = granted
+        if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            markPermissionAsked(KEY_ASKED_NOTIFICATIONS)
+            if (!ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.POST_NOTIFICATIONS)) {
+                Toast.makeText(
+                    this,
+                    "Notifications are disabled — tap Allow to open Settings",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            pendingPhotoReminder?.let { launchCameraFor(it) }
+            val reminder = pendingPhotoReminderId?.let { id ->
+                viewModel.reminders.value.firstOrNull { it.id == id }
+            }
+            if (reminder != null) {
+                launchCameraFor(reminder)
+            }
         } else {
-            Toast.makeText(this, "Camera permission is needed for photo proof", Toast.LENGTH_SHORT).show()
+            val hadAskedBefore = hasAskedPermission(KEY_ASKED_CAMERA)
+            markPermissionAsked(KEY_ASKED_CAMERA)
+            if (hadAskedBefore &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.CAMERA)
+            ) {
+                Toast.makeText(
+                    this,
+                    "Enable camera permission in App Settings for photo proof",
+                    Toast.LENGTH_LONG
+                ).show()
+                openAppDetailsSettings()
+            } else {
+                Toast.makeText(this, "Camera permission is needed for photo proof", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -69,15 +124,31 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (activeStepReminderId != null) {
-            stepTracker.start(preferDetector = granted)
+            stepTracker.stop()
+            stepTracker.start(preferDetector = granted, initialCount = stepCount)
+            if (!stepTracker.isRunning) {
+                Toast.makeText(
+                    this,
+                    "Step sensor unavailable — use the override below if needed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 
     private val takePictureLauncher = registerForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { saved ->
-        if (saved && pendingPhotoFilePath != null) {
-            capturedPhotoFilePath = pendingPhotoFilePath
+        val pending = pendingPhotoFilePath
+        pendingPhotoFilePath = null
+        if (saved && pending != null) {
+            val previous = capturedPhotoFilePath
+            capturedPhotoFilePath = pending
+            if (previous != null && previous != pending) {
+                deleteProofFile(previous)
+            }
+        } else if (pending != null) {
+            deleteProofFile(pending)
         }
     }
 
@@ -98,77 +169,144 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         NotificationChannels.ensureCreated(this)
 
+        if (savedInstanceState != null) {
+            pendingPhotoFilePath = savedInstanceState.getString(KEY_PENDING_PHOTO_PATH)
+            capturedPhotoFilePath = savedInstanceState.getString(KEY_CAPTURED_PHOTO_PATH)
+            pendingPhotoReminderId = savedInstanceState.getString(KEY_PENDING_PHOTO_REMINDER_ID)
+            stepCount = savedInstanceState.getInt(KEY_STEP_COUNT, 0)
+            activeStepReminderId = savedInstanceState.getString(KEY_ACTIVE_STEP_REMINDER_ID)
+            nfcMismatchMessage = savedInstanceState.getString(KEY_NFC_MISMATCH_MESSAGE)
+            viewModel.restoreProofReminder(savedInstanceState.getString(KEY_PROOF_REMINDER_ID))
+        } else {
+            pruneStaleProofFiles()
+        }
+
         stepTracker = StepTracker(this) { count, fallback ->
             stepCount = count
             usingStepFallback = fallback
             val currentId = activeStepReminderId ?: return@StepTracker
             val reminder = viewModel.reminders.value.firstOrNull { it.id == currentId } ?: return@StepTracker
-            if (count >= reminder.requiredSteps) {
+            if (!reminder.isCompleted && count >= reminder.requiredSteps) {
                 stepTracker.stop()
                 activeStepReminderId = null
+                stepCount = 0
                 viewModel.completeReminder(currentId, proofNote = "Walked $count steps")
             }
         }
 
         refreshPermissionStates()
+        refreshNfcStates()
         handleDeepLinkIntent(intent)
 
         setContent {
             NudgeTheme {
                 val reminders by viewModel.reminders.collectAsState()
                 val proofReminderId by viewModel.proofReminderId.collectAsState()
+                val pairingReminderId by viewModel.pairingReminderId.collectAsState()
                 val proofReminder = proofReminderId?.let { id -> reminders.firstOrNull { it.id == id } }
 
+                LaunchedEffect(proofReminderId, proofReminder?.isCompleted) {
+                    if (proofReminderId != null && (proofReminder == null || proofReminder.isCompleted)) {
+                        closeHomeProofDialog()
+                    }
+                }
+
                 LaunchedEffect(proofReminder?.id, proofReminder?.proofType) {
-                    if (proofReminder?.proofType == ProofType.STEPS) {
-                        stepCount = 0
-                        activeStepReminderId = proofReminder.id
-                        val hasActivityPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                            ContextCompat.checkSelfPermission(
-                                this@MainActivity,
-                                Manifest.permission.ACTIVITY_RECOGNITION
-                            ) == PackageManager.PERMISSION_GRANTED
-                        if (hasActivityPerm) {
-                            stepTracker.start(preferDetector = true)
-                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+                    if (proofReminder != null && !proofReminder.isCompleted && proofReminder.proofType == ProofType.STEPS) {
+                        val isSameReminder = activeStepReminderId == proofReminder.id
+                        if (!isSameReminder) {
+                            stepTracker.stop()
+                            stepCount = 0
+                            activeStepReminderId = proofReminder.id
                         }
+                        startStepTrackingForActiveReminder(initialCount = stepCount)
                     } else {
                         stepTracker.stop()
+                        stepCount = 0
                         activeStepReminderId = null
                         if (proofReminder?.proofType != ProofType.PHOTO) {
-                            capturedPhotoFilePath = null
+                            clearCapturedPhoto(deleteFile = true)
                         }
                     }
+                    if (proofReminder?.proofType != ProofType.NFC) {
+                        nfcMismatchMessage = null
+                    }
+                }
+
+                LaunchedEffect(pairingReminderId, proofReminder?.id, proofReminder?.proofType, proofReminder?.isCompleted, nfcEnabled) {
+                    updateNfcForegroundDispatch()
                 }
 
                 HomeScreen(
                     viewModel = viewModel,
                     notificationsAllowed = notificationsAllowed,
                     exactAlarmsAllowed = exactAlarmsAllowed,
-                    nfcSupported = NfcHelper.isSupported(this),
-                    nfcEnabled = NfcHelper.isEnabled(this),
+                    fullScreenIntentAllowed = fullScreenIntentAllowed,
+                    nfcSupported = nfcSupported,
+                    nfcEnabled = nfcEnabled,
+                    nfcMismatchMessage = nfcMismatchMessage,
                     photoFilePath = capturedPhotoFilePath,
                     stepCount = stepCount,
                     usingStepFallback = usingStepFallback,
+                    resumeTick = resumeTick,
                     onRequestNotifications = ::requestNotificationsPermission,
                     onOpenExactAlarmSettings = ::openExactAlarmSettings,
+                    onOpenFullScreenIntentSettings = ::openFullScreenIntentSettings,
                     onStartVoiceInput = ::launchVoiceInput,
                     onTestReminderNow = { reminder ->
                         val testIntent = Intent(this, AlarmAlertActivity::class.java).apply {
                             putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
+                            putExtra(AlarmScheduler.EXTRA_TEST_MODE, true)
+                            putExtra(AlarmScheduler.EXTRA_SHOULD_RING, true)
                         }
                         startActivity(testIntent)
                     },
                     onTakeProofPhoto = ::requestCameraAndLaunch,
                     onConfirmProofPhoto = { reminder ->
-                        capturedPhotoFilePath = null
+                        clearCapturedPhoto(deleteFile = true)
+                        nfcMismatchMessage = null
                         viewModel.completeReminder(reminder.id, proofNote = "Photo proof verified")
                     },
                     onOverrideProof = { reminder, reason ->
-                        capturedPhotoFilePath = null
+                        clearCapturedPhoto(deleteFile = true)
+                        nfcMismatchMessage = null
                         viewModel.completeReminder(reminder.id, proofNote = "Override: $reason")
-                    }
+                    },
+                    onCloseProofDialog = ::closeHomeProofDialog
+                )
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_PENDING_PHOTO_PATH, pendingPhotoFilePath)
+        outState.putString(KEY_CAPTURED_PHOTO_PATH, capturedPhotoFilePath)
+        outState.putString(KEY_PENDING_PHOTO_REMINDER_ID, pendingPhotoReminderId)
+        outState.putInt(KEY_STEP_COUNT, stepCount)
+        outState.putString(KEY_ACTIVE_STEP_REMINDER_ID, activeStepReminderId)
+        outState.putString(KEY_PROOF_REMINDER_ID, viewModel.proofReminderId.value)
+        outState.putString(KEY_NFC_MISMATCH_MESSAGE, nfcMismatchMessage)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!isNfcReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                nfcStateReceiver,
+                IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isNfcReceiverRegistered = true
+        }
+        val currentStepId = activeStepReminderId
+        if (currentStepId != null && viewModel.proofReminderId.value == currentStepId) {
+            val active = viewModel.reminders.value.firstOrNull { it.id == currentStepId }
+            if (active != null && !active.isCompleted && active.proofType == ProofType.STEPS) {
+                startStepTrackingForActiveReminder(
+                    initialCount = stepCount,
+                    requestPermissionIfMissing = false
                 )
             }
         }
@@ -176,17 +314,39 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isResumedState = true
+        resumeTick += 1
         refreshPermissionStates()
-        NfcHelper.enableForegroundDispatch(this)
+        refreshNfcStates()
+        updateNfcForegroundDispatch()
     }
 
     override fun onPause() {
+        isResumedState = false
         NfcHelper.disableForegroundDispatch(this)
         super.onPause()
     }
 
+    override fun onStop() {
+        stepTracker.stop()
+        if (isNfcReceiverRegistered) {
+            try {
+                unregisterReceiver(nfcStateReceiver)
+            } catch (_: IllegalArgumentException) {
+                // Receiver was not registered.
+            }
+            isNfcReceiverRegistered = false
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         stepTracker.stop()
+        if (isFinishing) {
+            clearCapturedPhoto(deleteFile = true)
+            pendingPhotoFilePath?.let { deleteProofFile(it) }
+            pendingPhotoFilePath = null
+        }
         super.onDestroy()
     }
 
@@ -196,18 +356,20 @@ class MainActivity : ComponentActivity() {
         val tagHex = NfcHelper.extractTagHexId(intent)
         if (tagHex != null) {
             if (viewModel.onNfcTagScanned(tagHex)) {
+                updateNfcForegroundDispatch()
                 return
             }
             val activeProofId = viewModel.proofReminderId.value
             val activeProof = activeProofId?.let { id ->
                 viewModel.reminders.value.firstOrNull { it.id == id }
             }
-            if (activeProof?.proofType == ProofType.NFC) {
+            if (activeProof != null && !activeProof.isCompleted && activeProof.proofType == ProofType.NFC) {
                 val expected = activeProof.nfcTagId
                 if (expected == null || expected.equals(tagHex, ignoreCase = true)) {
+                    nfcMismatchMessage = null
                     viewModel.completeReminder(activeProof.id, proofNote = "NFC tag verified (${tagHex.takeLast(8)})")
                 } else {
-                    Toast.makeText(this, "That's a different NFC tag — try your paired one", Toast.LENGTH_SHORT).show()
+                    nfcMismatchMessage = "That tag doesn't match the paired tag (${expected.takeLast(8)})."
                 }
             }
             return
@@ -215,9 +377,20 @@ class MainActivity : ComponentActivity() {
         handleDeepLinkIntent(intent)
     }
 
+    private fun closeHomeProofDialog() {
+        stepTracker.stop()
+        stepCount = 0
+        activeStepReminderId = null
+        clearCapturedPhoto(deleteFile = true)
+        nfcMismatchMessage = null
+        viewModel.closeProofDialog()
+        updateNfcForegroundDispatch()
+    }
+
     private fun handleDeepLinkIntent(intent: Intent?) {
         val breakdownId = intent?.getStringExtra(EXTRA_OPEN_BREAKDOWN_ID)
         if (!breakdownId.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_OPEN_BREAKDOWN_ID)
             viewModel.openDetail(breakdownId)
         }
     }
@@ -229,12 +402,97 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
-        exactAlarmsAllowed = AlarmScheduler.canScheduleExact(this)
+
+        val newExactAlarmsAllowed = AlarmScheduler.canScheduleExact(this)
+        val wasExactDisallowed = previousExactAlarmsAllowed == false
+        exactAlarmsAllowed = newExactAlarmsAllowed
+        previousExactAlarmsAllowed = newExactAlarmsAllowed
+        if (wasExactDisallowed && newExactAlarmsAllowed) {
+            AlarmScheduler.rescheduleAll(this)
+        }
+
+        fullScreenIntentAllowed = AlarmScheduler.canUseFullScreenIntent(this)
+    }
+
+    private fun refreshNfcStates() {
+        nfcSupported = NfcHelper.isSupported(this)
+        nfcEnabled = NfcHelper.isEnabled(this)
+    }
+
+    private fun shouldListenForNfc(): Boolean {
+        if (!nfcSupported || !nfcEnabled) return false
+        if (viewModel.pairingReminderId.value != null) return true
+        val activeProofId = viewModel.proofReminderId.value ?: return false
+        val activeProof = viewModel.reminders.value.firstOrNull { it.id == activeProofId }
+        return activeProof != null && !activeProof.isCompleted && activeProof.proofType == ProofType.NFC
+    }
+
+    private fun updateNfcForegroundDispatch() {
+        if (!isResumedState) return
+        if (shouldListenForNfc()) {
+            NfcHelper.enableForegroundDispatch(this)
+        } else {
+            NfcHelper.disableForegroundDispatch(this)
+        }
+    }
+
+    private fun startStepTrackingForActiveReminder(
+        initialCount: Int,
+        requestPermissionIfMissing: Boolean = true
+    ) {
+        val hasActivityPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACTIVITY_RECOGNITION
+            ) == PackageManager.PERMISSION_GRANTED
+        if (hasActivityPerm) {
+            stepTracker.start(preferDetector = true, initialCount = initialCount)
+            if (!stepTracker.isRunning) {
+                Toast.makeText(
+                    this,
+                    "Step sensor unavailable — use the override below if needed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else if (requestPermissionIfMissing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+        } else {
+            stepTracker.start(preferDetector = false, initialCount = initialCount)
+            if (!stepTracker.isRunning) {
+                Toast.makeText(
+                    this,
+                    "Step sensor unavailable — use the override below if needed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun hasAskedPermission(prefKey: String): Boolean {
+        return getSharedPreferences(PREFS_PERMISSIONS, MODE_PRIVATE).getBoolean(prefKey, false)
+    }
+
+    private fun isPermanentlyDenied(permission: String, prefKey: String): Boolean {
+        return hasAskedPermission(prefKey) &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(this, permission)
+    }
+
+    private fun markPermissionAsked(prefKey: String) {
+        getSharedPreferences(PREFS_PERMISSIONS, MODE_PRIVATE)
+            .edit()
+            .putBoolean(prefKey, true)
+            .apply()
     }
 
     private fun requestNotificationsPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            if (isPermanentlyDenied(permission, KEY_ASKED_NOTIFICATIONS)) {
+                Toast.makeText(this, "Enable notifications in App Settings", Toast.LENGTH_LONG).show()
+                openAppDetailsSettings()
+            } else {
+                notificationPermissionLauncher.launch(permission)
+            }
         }
     }
 
@@ -243,7 +501,39 @@ class MainActivity : ComponentActivity() {
             val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
                 data = Uri.parse("package:$packageName")
             }
+            try {
+                startActivity(intent)
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Fall back to App Settings below.
+            }
+        }
+        openAppDetailsSettings()
+    }
+
+    private fun openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            try {
+                startActivity(intent)
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Fall back to App Settings below.
+            }
+        }
+        openAppDetailsSettings()
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        try {
             startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Couldn't open App Settings", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -260,11 +550,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestCameraAndLaunch(reminder: Reminder) {
-        pendingPhotoReminder = reminder
+        pendingPhotoReminderId = reminder.id
         val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         if (hasCamera) {
             launchCameraFor(reminder)
+        } else if (isPermanentlyDenied(Manifest.permission.CAMERA, KEY_ASKED_CAMERA)) {
+            Toast.makeText(this, "Enable camera permission in App Settings for photo proof", Toast.LENGTH_LONG).show()
+            openAppDetailsSettings()
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -275,10 +568,60 @@ class MainActivity : ComponentActivity() {
         val photoFile = File(proofsDir, "proof_${reminder.id}_${System.currentTimeMillis()}.jpg")
         pendingPhotoFilePath = photoFile.absolutePath
         val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
-        takePictureLauncher.launch(uri)
+        try {
+            takePictureLauncher.launch(uri)
+        } catch (_: ActivityNotFoundException) {
+            pendingPhotoFilePath = null
+            deleteProofFile(photoFile.absolutePath)
+            Toast.makeText(this, "No camera app is available on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun clearCapturedPhoto(deleteFile: Boolean) {
+        val oldPath = capturedPhotoFilePath
+        capturedPhotoFilePath = null
+        if (deleteFile) {
+            deleteProofFile(oldPath)
+        }
+    }
+
+    private fun deleteProofFile(path: String?) {
+        if (path.isNullOrBlank()) return
+        runCatching {
+            val file = File(path)
+            if (file.exists()) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun pruneStaleProofFiles() {
+        val proofsDir = File(cacheDir, "proofs")
+        if (!proofsDir.exists() || !proofsDir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - STALE_PROOF_MAX_AGE_MS
+        val keepPaths = setOfNotNull(pendingPhotoFilePath, capturedPhotoFilePath)
+        proofsDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.absolutePath !in keepPaths && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
     }
 
     companion object {
         const val EXTRA_OPEN_BREAKDOWN_ID = "extra_open_breakdown_id"
+
+        private const val PREFS_PERMISSIONS = "nudge_permission_prefs"
+        private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
+        private const val KEY_ASKED_CAMERA = "asked_camera"
+
+        private const val KEY_PENDING_PHOTO_PATH = "state_pending_photo_path"
+        private const val KEY_CAPTURED_PHOTO_PATH = "state_captured_photo_path"
+        private const val KEY_PENDING_PHOTO_REMINDER_ID = "state_pending_photo_reminder_id"
+        private const val KEY_STEP_COUNT = "state_step_count"
+        private const val KEY_ACTIVE_STEP_REMINDER_ID = "state_active_step_reminder_id"
+        private const val KEY_PROOF_REMINDER_ID = "state_proof_reminder_id"
+        private const val KEY_NFC_MISMATCH_MESSAGE = "state_nfc_mismatch_message"
+
+        private const val STALE_PROOF_MAX_AGE_MS = 60 * 60_000L
     }
 }

@@ -16,6 +16,23 @@ import java.time.temporal.TemporalAdjusters
  */
 object NaturalLanguageParser {
 
+    private const val MAX_RELATIVE_HOURS = 24L * 365L
+    private const val MAX_RELATIVE_MINUTES = 60L * 24L * 365L
+    private const val MAX_RELATIVE_SECONDS = 60L * 60L * 24L * 365L
+
+    private enum class PartOfDay {
+        MORNING,
+        AFTERNOON,
+        EVENING_OR_NIGHT
+    }
+
+    private enum class DateSource {
+        NONE,
+        TODAY_OR_TONIGHT,
+        TOMORROW,
+        WEEKDAY
+    }
+
     private val relativeCompoundRegex = Regex(
         """\bin\s+(\d+)\s*(?:hours?|hrs?|h)\s*(?:and\s*)?(\d+)\s*(?:minutes?|mins?|m)\b""",
         RegexOption.IGNORE_CASE
@@ -27,25 +44,28 @@ object NaturalLanguageParser {
     private val halfHourRegex = Regex("""\bin\s+half\s+an\s+hour\b""", RegexOption.IGNORE_CASE)
 
     private val clockTimeRegex = Regex(
-        """\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|\b(?:at\s+)(\d{1,2})(?::(\d{2}))\b|\bat\s+([01]?\d|2[0-3])\b""",
+        """\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap](?:\.\s*m\.?|m))(?![A-Za-z0-9])|\bat\s+(\d{1,2}):(\d{2})\b(?![-\w])|\bat\s+([01]?\d|2[0-3])\b(?!\s*[-./]\s*\w|:\d)""",
         RegexOption.IGNORE_CASE
     )
-    private val bare24HourRegex = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b""")
+    private val bare24HourRegex = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b(?![-\w])""")
+
+    private val weekdayWordPattern = """(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"""
+    private val weekdayTokenRegex = Regex(weekdayWordPattern, RegexOption.IGNORE_CASE)
 
     private val every2HoursRegex = Regex("""\bevery\s+(?:2|two)\s*(?:hours?|hrs?|h)\b""", RegexOption.IGNORE_CASE)
     private val everyWeekdayRegex = Regex("""\bevery\s+weekday(?:s)?\b|\bweekdays\b""", RegexOption.IGNORE_CASE)
     private val everyDayRegex = Regex(
-        """\b(?:every\s+day|daily|every\s+morning|every\s+evening|every\s+night)\b""",
+        """\b(?:every\s+day|daily|every\s+morning|every\s+afternoon|every\s+evening|every\s+night)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val everySpecificDayRegex = Regex(
-        """\bevery\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b""",
+    private val everySpecificDaysRegex = Regex(
+        """\bevery\s+($weekdayWordPattern(?:\s*(?:,\s*(?:and|&)|,|and|&)\s*$weekdayWordPattern)*)\b""",
         RegexOption.IGNORE_CASE
     )
     private val weeklyRegex = Regex("""\b(?:every\s+week|weekly)\b""", RegexOption.IGNORE_CASE)
 
     private val nextDayRegex = Regex(
-        """\b(next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b""",
+        """\b(?:on\s+)?(next\s+)?($weekdayWordPattern)\b""",
         RegexOption.IGNORE_CASE
     )
     private val tomorrowPhraseRegex = Regex(
@@ -53,29 +73,39 @@ object NaturalLanguageParser {
         RegexOption.IGNORE_CASE
     )
     private val tonightRegex = Regex("""\btonight\b""", RegexOption.IGNORE_CASE)
-    private val thisPartRegex = Regex("""\bthis\s+(morning|afternoon|evening)\b""", RegexOption.IGNORE_CASE)
+    private val thisPartRegex = Regex("""\bthis\s+(morning|afternoon|evening|night)\b""", RegexOption.IGNORE_CASE)
+    private val inThePartRegex = Regex("""\bin\s+the\s+(morning|afternoon|evening)\b""", RegexOption.IGNORE_CASE)
     private val todayRegex = Regex("""\btoday\b""", RegexOption.IGNORE_CASE)
     private val noonRegex = Regex("""\b(?:at\s+)?noon\b""", RegexOption.IGNORE_CASE)
     private val midnightRegex = Regex("""\b(?:at\s+)?midnight\b""", RegexOption.IGNORE_CASE)
 
     private val urgencyRegex = Regex(
-        """\b(?:urgent|important|critical|asap|must|don'?t\s+forget)\b""",
+        """\b(?:urgent(?!\s+care\b)|important|critical|asap|must|don'?t\s+forget(?:\s+to)?)\b""",
         RegexOption.IGNORE_CASE
     )
     private val stepCountRegex = Regex(
-        """\b(?:walk\s+)?(\d{1,3})\s*steps?\b|\bwalk\s+(\d{1,3})\b""",
+        """\b(?:(?:with|walk)\s+)?(\d+)\s*steps?\b""",
         RegexOption.IGNORE_CASE
     )
-    private val stepKeywordRegex = Regex(
-        """\b(?:walk|steps?|get\s+up|move\s+around)\b""",
+    private val stepProofRegex = Regex(
+        """\b(?:with\s+)?steps?\s+proof\b""",
         RegexOption.IGNORE_CASE
     )
-    private val photoRegex = Regex(
-        """\b(?:with\s+(?:a\s+)?(?:photo|pic|picture)|photo\s+proof|snap\s+(?:a\s+)?(?:photo|pic)|photo|picture|pic|camera|snap)\b""",
+    private val explicitPhotoRegex = Regex(
+        """\b(?:with\s+(?:a\s+)?(?:photo|pic|picture)|(?:photo|picture)\s+proof|snap\s+(?:a\s+)?(?:photo|pic))\b""",
         RegexOption.IGNORE_CASE
+    )
+    private val trailingPhotoRegex = Regex(
+        """(?:^|\s+)(photo|pic)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val nonProofPhotoPrecedingWords = setOf(
+        "a", "an", "the", "my", "our", "your", "his", "her", "their", "this", "that",
+        "family", "group", "passport", "id", "profile", "old", "new",
+        "print", "edit", "send", "share", "upload", "frame", "post", "take"
     )
     private val nfcRegex = Regex(
-        """\b(?:nfc\s+tag|tap\s+tag|scan\s+tag|tag\s+proof|nfc)\b""",
+        """\b(?:with\s+(?:an?\s+)?)?(?:nfc\s+tag|nfc\s+proof|tap\s+tag|scan\s+tag|tag\s+proof|nfc)\b""",
         RegexOption.IGNORE_CASE
     )
 
@@ -105,11 +135,14 @@ object NaturalLanguageParser {
             working = working.replace(urgencyRegex, " ")
         }
 
-        // 2. Proof type
+        // 2. Proof type (explicit intent only; never hijack ordinary words like "walk", "camera", "picture")
         var proofType = ProofType.NONE
         var requiredSteps = 15
 
         val stepCountMatch = stepCountRegex.find(working)
+        val trimmedForTrailingPhoto = working.trimEnd()
+        val trailingPhotoRange = findTrailingPhotoProofRange(trimmedForTrailingPhoto)
+
         when {
             nfcRegex.containsMatchIn(working) -> {
                 proofType = ProofType.NFC
@@ -117,33 +150,37 @@ object NaturalLanguageParser {
                 working = working.replace(nfcRegex, " ")
             }
             stepCountMatch != null -> {
-                val parsedCount = (stepCountMatch.groupValues[1].ifEmpty { stepCountMatch.groupValues[2] })
-                    .toIntOrNull()
-                    ?.coerceIn(5, 500) ?: 15
+                val parsedCount = parseClampedLong(stepCountMatch.groupValues[1], 5L, 500L).toInt()
                 proofType = ProofType.STEPS
                 requiredSteps = parsedCount
                 hints += "$parsedCount steps"
-                working = working.replace(stepCountRegex, " ")
+                working = working.replaceRange(stepCountMatch.range, " ")
             }
-            photoRegex.containsMatchIn(working) -> {
-                proofType = ProofType.PHOTO
-                hints += "Photo proof"
-                working = working.replace(photoRegex, " ")
-            }
-            stepKeywordRegex.containsMatchIn(working) -> {
+            stepProofRegex.containsMatchIn(working) -> {
                 proofType = ProofType.STEPS
                 requiredSteps = 15
                 hints += "15 steps"
-                // Leave verbs like "walk" or "get up" inside the title if no explicit step count was given.
+                working = working.replace(stepProofRegex, " ")
+            }
+            explicitPhotoRegex.containsMatchIn(working) -> {
+                proofType = ProofType.PHOTO
+                hints += "Photo proof"
+                working = working.replace(explicitPhotoRegex, " ")
+            }
+            trailingPhotoRange != null -> {
+                proofType = ProofType.PHOTO
+                hints += "Photo proof"
+                working = trimmedForTrailingPhoto.replaceRange(trailingPhotoRange, " ")
             }
         }
 
         // 3. Recurrence
         var repeatRule = RepeatRule.NONE
         var recurrenceHintTime: LocalTime? = null
-        var recurrenceTargetDay: DayOfWeek? = null
+        var recurrencePartOfDay: PartOfDay? = null
+        var recurrenceTargetDays: List<DayOfWeek> = emptyList()
 
-        val specificDayMatch = everySpecificDayRegex.find(working)
+        val specificDaysMatch = everySpecificDaysRegex.find(working)
         when {
             every2HoursRegex.containsMatchIn(working) -> {
                 repeatRule = RepeatRule.HOURLY_2
@@ -155,20 +192,36 @@ object NaturalLanguageParser {
                 hints += "Weekdays"
                 working = working.replace(everyWeekdayRegex, " ")
             }
-            specificDayMatch != null -> {
+            specificDaysMatch != null -> {
                 repeatRule = RepeatRule.WEEKLY
-                recurrenceTargetDay = parseDayOfWeek(specificDayMatch.groupValues[1])
+                recurrenceTargetDays = weekdayTokenRegex
+                    .findAll(specificDaysMatch.groupValues[1])
+                    .mapNotNull { parseDayOfWeek(it.value) }
+                    .distinct()
+                    .toList()
                 hints += "Weekly"
-                working = working.replace(everySpecificDayRegex, " ")
+                working = working.replaceRange(specificDaysMatch.range, " ")
             }
             everyDayRegex.containsMatchIn(working) -> {
                 val matched = everyDayRegex.find(working)?.value?.lowercase().orEmpty()
                 repeatRule = RepeatRule.DAILY
-                recurrenceHintTime = when {
-                    matched.contains("morning") -> LocalTime.of(8, 0)
-                    matched.contains("evening") -> LocalTime.of(19, 0)
-                    matched.contains("night") -> LocalTime.of(21, 0)
-                    else -> null
+                when {
+                    matched.contains("morning") -> {
+                        recurrenceHintTime = LocalTime.of(8, 0)
+                        recurrencePartOfDay = PartOfDay.MORNING
+                    }
+                    matched.contains("afternoon") -> {
+                        recurrenceHintTime = LocalTime.of(14, 0)
+                        recurrencePartOfDay = PartOfDay.AFTERNOON
+                    }
+                    matched.contains("evening") -> {
+                        recurrenceHintTime = LocalTime.of(19, 0)
+                        recurrencePartOfDay = PartOfDay.EVENING_OR_NIGHT
+                    }
+                    matched.contains("night") -> {
+                        recurrenceHintTime = LocalTime.of(21, 0)
+                        recurrencePartOfDay = PartOfDay.EVENING_OR_NIGHT
+                    }
                 }
                 hints += "Daily"
                 working = working.replace(everyDayRegex, " ")
@@ -180,7 +233,7 @@ object NaturalLanguageParser {
             }
         }
 
-        // 4. Relative time (highest priority)
+        // 4. Relative time (highest priority; preserve seconds and clamp huge offsets safely)
         var targetDateTime: ZonedDateTime? = null
 
         val compoundMatch = relativeCompoundRegex.find(working)
@@ -189,34 +242,47 @@ object NaturalLanguageParser {
 
         when {
             compoundMatch != null -> {
-                val hours = compoundMatch.groupValues[1].toLong()
-                val mins = compoundMatch.groupValues[2].toLong()
-                targetDateTime = now.plusHours(hours).plusMinutes(mins).withSecond(0).withNano(0)
+                val hours = parseClampedLong(compoundMatch.groupValues[1], 0L, MAX_RELATIVE_HOURS)
+                val rawMins = parseClampedLong(compoundMatch.groupValues[2], 0L, MAX_RELATIVE_MINUTES)
+                val mins = if (hours == 0L && rawMins == 0L) 1L else rawMins
+                targetDateTime = now.plusHours(hours).plusMinutes(mins).withNano(0)
                 hints += "In ${hours}h ${mins}m"
                 working = working.replaceRange(compoundMatch.range, " ")
             }
             halfHourMatch != null -> {
-                targetDateTime = now.plusMinutes(30).withSecond(0).withNano(0)
+                targetDateTime = now.plusMinutes(30).withNano(0)
                 hints += "In 30m"
                 working = working.replaceRange(halfHourMatch.range, " ")
             }
             singleRelMatch != null -> {
-                val amount = singleRelMatch.groupValues[1].toLong()
+                val rawDigits = singleRelMatch.groupValues[1]
                 val unit = singleRelMatch.groupValues[2].lowercase()
+                val clampedAmount: Long
                 targetDateTime = when {
-                    unit.startsWith("s") -> now.plusSeconds(amount).withNano(0)
-                    unit.startsWith("h") -> now.plusHours(amount).withSecond(0).withNano(0)
-                    else -> now.plusMinutes(amount).withSecond(0).withNano(0)
+                    unit.startsWith("s") -> {
+                        clampedAmount = parseClampedLong(rawDigits, 1L, MAX_RELATIVE_SECONDS)
+                        now.plusSeconds(clampedAmount).withNano(0)
+                    }
+                    unit.startsWith("h") -> {
+                        clampedAmount = parseClampedLong(rawDigits, 1L, MAX_RELATIVE_HOURS)
+                        now.plusHours(clampedAmount).withNano(0)
+                    }
+                    else -> {
+                        clampedAmount = parseClampedLong(rawDigits, 1L, MAX_RELATIVE_MINUTES)
+                        now.plusMinutes(clampedAmount).withNano(0)
+                    }
                 }
-                hints += "In $amount${unit.first()}"
+                hints += "In $clampedAmount${unit.first()}"
                 working = working.replaceRange(singleRelMatch.range, " ")
             }
         }
 
         // 5. Absolute date + time if no relative time matched
-        val resolvedDateTime: ZonedDateTime = targetDateTime ?: run {
+        var resolvedDateTime: ZonedDateTime = targetDateTime ?: run {
             var explicitDate: LocalDate? = null
+            var dateSource = DateSource.NONE
             var defaultPartTime: LocalTime? = recurrenceHintTime
+            var partOfDayHint: PartOfDay? = recurrencePartOfDay
 
             val tomorrowMatch = tomorrowPhraseRegex.find(working)
             val thisPartMatch = thisPartRegex.find(working)
@@ -225,21 +291,30 @@ object NaturalLanguageParser {
             when {
                 tomorrowMatch != null -> {
                     explicitDate = now.toLocalDate().plusDays(1)
-                    defaultPartTime = partOfDayTime(tomorrowMatch.groupValues[1]) ?: defaultPartTime
+                    dateSource = DateSource.TOMORROW
+                    val part = tomorrowMatch.groupValues[1]
+                    defaultPartTime = partOfDayTime(part) ?: defaultPartTime
+                    partOfDayHint = parsePartOfDay(part) ?: partOfDayHint
                     working = working.replaceRange(tomorrowMatch.range, " ")
                 }
                 tonightRegex.containsMatchIn(working) -> {
                     explicitDate = now.toLocalDate()
+                    dateSource = DateSource.TODAY_OR_TONIGHT
                     defaultPartTime = LocalTime.of(20, 0)
+                    partOfDayHint = PartOfDay.EVENING_OR_NIGHT
                     working = working.replace(tonightRegex, " ")
                 }
                 thisPartMatch != null -> {
                     explicitDate = now.toLocalDate()
-                    defaultPartTime = partOfDayTime(thisPartMatch.groupValues[1]) ?: defaultPartTime
+                    dateSource = DateSource.TODAY_OR_TONIGHT
+                    val part = thisPartMatch.groupValues[1]
+                    defaultPartTime = partOfDayTime(part) ?: defaultPartTime
+                    partOfDayHint = parsePartOfDay(part) ?: partOfDayHint
                     working = working.replaceRange(thisPartMatch.range, " ")
                 }
                 todayRegex.containsMatchIn(working) -> {
                     explicitDate = now.toLocalDate()
+                    dateSource = DateSource.TODAY_OR_TONIGHT
                     working = working.replace(todayRegex, " ")
                 }
                 weekdayMatch != null -> {
@@ -249,20 +324,23 @@ object NaturalLanguageParser {
                         explicitDate = if (isNext) {
                             now.toLocalDate().with(TemporalAdjusters.next(dow))
                         } else {
-                            val candidate = now.toLocalDate().with(TemporalAdjusters.nextOrSame(dow))
-                            candidate
+                            now.toLocalDate().with(TemporalAdjusters.nextOrSame(dow))
                         }
+                        dateSource = DateSource.WEEKDAY
                         working = working.replaceRange(weekdayMatch.range, " ")
                     }
                 }
-                recurrenceTargetDay != null -> {
-                    explicitDate = now.toLocalDate().with(TemporalAdjusters.nextOrSame(recurrenceTargetDay))
-                }
+            }
+
+            val inThePartMatch = inThePartRegex.find(working)
+            if (inThePartMatch != null) {
+                val part = inThePartMatch.groupValues[1]
+                defaultPartTime = partOfDayTime(part) ?: defaultPartTime
+                partOfDayHint = parsePartOfDay(part) ?: partOfDayHint
+                working = working.replaceRange(inThePartMatch.range, " ")
             }
 
             var explicitTime: LocalTime? = null
-            val clockMatch = clockTimeRegex.find(working)
-            val bare24Match = bare24HourRegex.find(working)
             when {
                 noonRegex.containsMatchIn(working) -> {
                     explicitTime = LocalTime.of(12, 0)
@@ -272,63 +350,113 @@ object NaturalLanguageParser {
                     explicitTime = LocalTime.of(0, 0)
                     working = working.replace(midnightRegex, " ")
                 }
-                clockMatch != null -> {
-                    explicitTime = extractClockTime(clockMatch)
-                    if (explicitTime != null) {
-                        working = working.replaceRange(clockMatch.range, " ")
+                else -> {
+                    // Try every clock match so an invalid earlier token like "15pm" doesn't block a valid later time.
+                    for (match in clockTimeRegex.findAll(working)) {
+                        val extracted = extractClockTime(match, partOfDayHint)
+                        if (extracted != null) {
+                            explicitTime = extracted
+                            working = working.replaceRange(match.range, " ")
+                            break
+                        }
                     }
-                }
-                bare24Match != null -> {
-                    val h = bare24Match.groupValues[1].toIntOrNull()
-                    val m = bare24Match.groupValues[2].toIntOrNull()
-                    if (h != null && m != null && h in 0..23 && m in 0..59) {
-                        explicitTime = LocalTime.of(h, m)
-                        working = working.replaceRange(bare24Match.range, " ")
+                    if (explicitTime == null) {
+                        for (match in bare24HourRegex.findAll(working)) {
+                            val rawHourStr = match.groupValues[1]
+                            val h = rawHourStr.toIntOrNull()
+                            val m = match.groupValues[2].toIntOrNull()
+                            if (h != null && m != null && h in 0..23 && m in 0..59) {
+                                val adjustedHour = applyPartOfDay(
+                                    hour = h,
+                                    partOfDay = partOfDayHint,
+                                    isZeroPadded24h = rawHourStr.length == 2 && rawHourStr.startsWith("0")
+                                )
+                                explicitTime = LocalTime.of(adjustedHour, m)
+                                working = working.replaceRange(match.range, " ")
+                                break
+                            }
+                        }
                     }
                 }
             }
 
-            var candidateDateTime: ZonedDateTime = when {
+            when {
                 explicitDate != null && explicitTime != null -> {
-                    val candidate = ZonedDateTime.of(explicitDate, explicitTime, now.zone)
+                    val candidate = resolveLocalDateTime(explicitDate, explicitTime, now)
                     if (!candidate.isAfter(now)) {
-                        if (repeatRule == RepeatRule.WEEKLY) candidate.plusWeeks(1) else candidate
+                        if (dateSource == DateSource.WEEKDAY || repeatRule == RepeatRule.WEEKLY) {
+                            resolveLocalDateTime(explicitDate.plusWeeks(1), explicitTime, now)
+                        } else {
+                            resolveLocalDateTime(explicitDate.plusDays(1), explicitTime, now)
+                        }
                     } else {
                         candidate
                     }
                 }
                 explicitDate != null -> {
                     val chosenTime = defaultPartTime ?: LocalTime.of(9, 0)
-                    val candidate = ZonedDateTime.of(explicitDate, chosenTime, now.zone)
-                    if (!candidate.isAfter(now) && explicitDate == now.toLocalDate()) {
-                        now.plusHours(1).withMinute(0).withSecond(0).withNano(0)
+                    val candidate = resolveLocalDateTime(explicitDate, chosenTime, now)
+                    if (!candidate.isAfter(now)) {
+                        if (dateSource == DateSource.WEEKDAY || repeatRule == RepeatRule.WEEKLY) {
+                            resolveLocalDateTime(explicitDate.plusWeeks(1), chosenTime, now)
+                        } else if (explicitDate == now.toLocalDate()) {
+                            val topOfNextHour = now.plusHours(1).withMinute(0).withSecond(0).withNano(0)
+                            if (topOfNextHour.isAfter(now)) {
+                                topOfNextHour
+                            } else {
+                                now.plusHours(2).withMinute(0).withSecond(0).withNano(0)
+                            }
+                        } else {
+                            resolveLocalDateTime(explicitDate.plusDays(1), chosenTime, now)
+                        }
                     } else {
                         candidate
                     }
                 }
+                recurrenceTargetDays.isNotEmpty() -> {
+                    val chosenTime = explicitTime ?: defaultPartTime ?: LocalTime.of(9, 0)
+                    recurrenceTargetDays
+                        .map { dow ->
+                            val baseDate = now.toLocalDate().with(TemporalAdjusters.nextOrSame(dow))
+                            val first = resolveLocalDateTime(baseDate, chosenTime, now)
+                            if (first.isAfter(now)) {
+                                first
+                            } else {
+                                resolveLocalDateTime(baseDate.plusWeeks(1), chosenTime, now)
+                            }
+                        }
+                        .minBy { it.toInstant() }
+                }
                 explicitTime != null -> {
-                    val todayCandidate = ZonedDateTime.of(now.toLocalDate(), explicitTime, now.zone)
-                    if (todayCandidate.isAfter(now)) todayCandidate else todayCandidate.plusDays(1)
+                    val todayCandidate = resolveLocalDateTime(now.toLocalDate(), explicitTime, now)
+                    if (todayCandidate.isAfter(now)) {
+                        todayCandidate
+                    } else {
+                        resolveLocalDateTime(now.toLocalDate().plusDays(1), explicitTime, now)
+                    }
                 }
                 defaultPartTime != null -> {
-                    val todayCandidate = ZonedDateTime.of(now.toLocalDate(), defaultPartTime, now.zone)
-                    if (todayCandidate.isAfter(now)) todayCandidate else todayCandidate.plusDays(1)
+                    val todayCandidate = resolveLocalDateTime(now.toLocalDate(), defaultPartTime, now)
+                    if (todayCandidate.isAfter(now)) {
+                        todayCandidate
+                    } else {
+                        resolveLocalDateTime(now.toLocalDate().plusDays(1), defaultPartTime, now)
+                    }
                 }
                 repeatRule == RepeatRule.HOURLY_2 -> {
-                    now.plusHours(2).withSecond(0).withNano(0)
+                    now.plusHours(2).withNano(0)
                 }
                 else -> nextDefaultTime(now)
             }
+        }
 
-            // Ensure recurring rules land on a weekday when requested
-            if (repeatRule == RepeatRule.WEEKDAYS) {
-                while (candidateDateTime.dayOfWeek == DayOfWeek.SATURDAY ||
-                    candidateDateTime.dayOfWeek == DayOfWeek.SUNDAY
-                ) {
-                    candidateDateTime = candidateDateTime.plusDays(1)
-                }
+        // Apply WEEKDAYS weekend-skip consistently to BOTH relative and absolute results.
+        if (repeatRule == RepeatRule.WEEKDAYS) {
+            while (resolvedDateTime.dayOfWeek == DayOfWeek.SATURDAY ||
+                resolvedDateTime.dayOfWeek == DayOfWeek.SUNDAY
+            ) {
+                resolvedDateTime = resolvedDateTime.plusDays(1)
             }
-            candidateDateTime
         }
 
         val cleanedTitle = cleanTitle(working).ifBlank { input }
@@ -343,7 +471,36 @@ object NaturalLanguageParser {
         )
     }
 
-    private fun extractClockTime(match: MatchResult): LocalTime? {
+    private fun resolveLocalDateTime(
+        date: LocalDate,
+        time: LocalTime,
+        now: ZonedDateTime
+    ): ZonedDateTime {
+        val earlier = ZonedDateTime.of(date, time, now.zone)
+        if (earlier.isAfter(now)) return earlier
+        val later = earlier.withLaterOffsetAtOverlap()
+        return if (later.isAfter(now)) later else earlier
+    }
+
+    private fun findTrailingPhotoProofRange(trimmedText: String): IntRange? {
+        val match = trailingPhotoRegex.find(trimmedText) ?: return null
+        val prefix = trimmedText.substring(0, match.range.first).trimEnd()
+        if (prefix.isEmpty()) return match.range
+        val prevWord = prefix.substringAfterLast(' ')
+            .trim(',', ';', ':', '-', '–', '—', '.', '!', '?')
+            .lowercase()
+        if (prevWord in nonProofPhotoPrecedingWords) {
+            return null
+        }
+        return match.range
+    }
+
+    private fun parseClampedLong(digits: String, min: Long, max: Long): Long {
+        val parsed = digits.toLongOrNull() ?: return max
+        return parsed.coerceIn(min, max)
+    }
+
+    private fun extractClockTime(match: MatchResult, partOfDay: PartOfDay?): LocalTime? {
         val g1 = match.groupValues[1]
         val g2 = match.groupValues[2]
         val g3 = match.groupValues[3]
@@ -354,9 +511,9 @@ object NaturalLanguageParser {
         return when {
             g1.isNotEmpty() && g3.isNotEmpty() -> {
                 val rawHour = g1.toIntOrNull() ?: return null
-                val minute = g2.toIntOrNull() ?: 0
+                val minute = if (g2.isEmpty()) 0 else (g2.toIntOrNull() ?: return null)
                 if (rawHour !in 1..12 || minute !in 0..59) return null
-                val isPm = g3.equals("pm", ignoreCase = true)
+                val isPm = g3.startsWith("p", ignoreCase = true)
                 val hour24 = when {
                     isPm && rawHour < 12 -> rawHour + 12
                     !isPm && rawHour == 12 -> 0
@@ -368,15 +525,46 @@ object NaturalLanguageParser {
                 val h = g4.toIntOrNull() ?: return null
                 val m = g5.toIntOrNull() ?: return null
                 if (h !in 0..23 || m !in 0..59) return null
-                LocalTime.of(h, m)
+                val adjustedHour = applyPartOfDay(
+                    hour = h,
+                    partOfDay = partOfDay,
+                    isZeroPadded24h = g4.length == 2 && g4.startsWith("0")
+                )
+                LocalTime.of(adjustedHour, m)
             }
             g6.isNotEmpty() -> {
                 val h = g6.toIntOrNull() ?: return null
                 if (h !in 0..23) return null
-                LocalTime.of(h, 0)
+                val adjustedHour = applyPartOfDay(
+                    hour = h,
+                    partOfDay = partOfDay,
+                    isZeroPadded24h = false
+                )
+                LocalTime.of(adjustedHour, 0)
             }
             else -> null
         }
+    }
+
+    private fun applyPartOfDay(hour: Int, partOfDay: PartOfDay?, isZeroPadded24h: Boolean): Int {
+        if (isZeroPadded24h) return hour
+        return when (partOfDay) {
+            PartOfDay.AFTERNOON -> if (hour in 1..11) hour + 12 else hour
+            PartOfDay.EVENING_OR_NIGHT -> when {
+                hour in 1..11 -> hour + 12
+                hour == 12 -> 0
+                else -> hour
+            }
+            PartOfDay.MORNING -> if (hour == 12) 0 else hour
+            null -> hour
+        }
+    }
+
+    private fun parsePartOfDay(part: String): PartOfDay? = when (part.lowercase()) {
+        "morning" -> PartOfDay.MORNING
+        "afternoon" -> PartOfDay.AFTERNOON
+        "evening", "night" -> PartOfDay.EVENING_OR_NIGHT
+        else -> null
     }
 
     private fun partOfDayTime(part: String): LocalTime? = when (part.lowercase()) {
@@ -407,12 +595,16 @@ object NaturalLanguageParser {
 
     private fun cleanTitle(raw: String): String {
         var s = raw
-            .replace(Regex("""[,;\-–—]+"""), " ")
+            .replace(Regex("""[,;]+"""), " ")
+            .replace(Regex("""\s+[-–—]+(?=\s|$)"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        // Trim dangling prepositions/articles left behind at the start or end
-        s = s.replace(Regex("""^(?:at|on|by|for|with|and|to\s+remember|remind\s+me\s+to)\s+""", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("""\s+(?:at|on|by|for|with|and|every|in|proof)$""", RegexOption.IGNORE_CASE), "")
+            .trimStart(':', '-', '–', '—', '.', ',', ';')
+            .trimEnd(':', '-', '–', '—', ',', ';')
+            .trim()
+        // Trim only genuinely dangling boilerplate/connectors (preserving phrasal-verb endings on/in/up/out/by).
+        s = s.replace(Regex("""^(?:remind\s+me\s+to|to\s+remember|at|with|and)\s+""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s+(?:at|with|and|every|proof)$""", RegexOption.IGNORE_CASE), "")
         s = s.trim()
         if (s.isNotEmpty() && s[0].isLowerCase()) {
             s = s[0].uppercaseChar() + s.substring(1)

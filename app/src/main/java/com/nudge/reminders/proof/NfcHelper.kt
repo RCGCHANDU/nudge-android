@@ -7,6 +7,7 @@ import android.content.Intent
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Build
+import java.util.Locale
 
 object NfcHelper {
 
@@ -58,6 +59,7 @@ object NfcHelper {
             intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
         }
         val idBytes = tag?.id ?: return null
-        return idBytes.joinToString(":") { "%02X".format(it) }
+        if (idBytes.isEmpty()) return null
+        return idBytes.joinToString(":") { "%02X".format(Locale.US, it) }
     }
 }

@@ -1,22 +1,33 @@
 package com.nudge.reminders
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +43,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -45,6 +57,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,41 +85,81 @@ import java.io.File
 class AlarmAlertActivity : ComponentActivity() {
 
     private lateinit var repo: ReminderRepository
-    private lateinit var stepTracker: StepTracker
+    private var stepTracker: StepTracker? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private var reminderState by mutableStateOf<Reminder?>(null)
     private var capturedPhotoPath by mutableStateOf<String?>(null)
     private var pendingPhotoPath: String? = null
     private var stepCount by mutableIntStateOf(0)
+    private var baseStepCount: Int = 0
     private var usingStepFallback by mutableStateOf(false)
+    private var nfcSupported by mutableStateOf(false)
+    private var nfcEnabled by mutableStateOf(false)
     private var nfcMismatchMessage by mutableStateOf<String?>(null)
     private var isMuted by mutableStateOf(false)
+    private var isTestMode by mutableStateOf(false)
+    private var shouldRing by mutableStateOf(false)
+
+    private var isAutoSilenced = false
+    private var hasRequestedActivityRecognition = false
+    private var awaitingActivityRecognitionResult = false
+    private var isActivityResumed = false
+    private var hasFinishedAction = false
+    private var nfcReceiverRegistered = false
 
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var volumeStep = 0
+
+    private val nfcStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == NfcAdapter.ACTION_ADAPTER_STATE_CHANGED) {
+                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF)
+                nfcEnabled = state == NfcAdapter.STATE_ON
+                updateNfcForegroundDispatch()
+            }
+        }
+    }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) launchProofCamera()
-        else Toast.makeText(this, "Camera permission is needed for photo proof", Toast.LENGTH_SHORT).show()
+        if (granted) {
+            launchProofCamera()
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            Toast.makeText(this, "Enable Camera in Settings for photo proof", Toast.LENGTH_SHORT).show()
+            openAppSettings()
+        } else {
+            Toast.makeText(this, "Camera permission is needed for photo proof", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private val activityRecognitionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (reminderState?.proofType == ProofType.STEPS) {
-            stepTracker.start(preferDetector = granted)
+        awaitingActivityRecognitionResult = false
+        if (reminderState?.proofType == ProofType.STEPS && !isFinishing) {
+            stepTracker?.stop()
+            stepTracker?.start(preferDetector = granted)
         }
     }
 
     private val takePictureLauncher = registerForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { saved ->
-        if (saved && pendingPhotoPath != null) {
-            capturedPhotoPath = pendingPhotoPath
+        val pending = pendingPhotoPath
+        pendingPhotoPath = null
+        if (saved && pending != null) {
+            val previous = capturedPhotoPath
+            if (previous != null && previous != pending) {
+                deleteFileQuietly(previous)
+            }
+            capturedPhotoPath = pending
+        } else if (pending != null) {
+            deleteFileQuietly(pending)
         }
     }
 
@@ -126,6 +180,13 @@ class AlarmAlertActivity : ComponentActivity() {
         }
     }
 
+    private val autoSilenceRunnable = Runnable {
+        isAutoSilenced = true
+        isMuted = true
+        stopAlarmMedia()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -133,32 +194,89 @@ class AlarmAlertActivity : ComponentActivity() {
         NotificationChannels.ensureCreated(this)
 
         repo = ReminderRepository.getInstance(this)
-        val reminderId = intent.getStringExtra(AlarmScheduler.EXTRA_REMINDER_ID)
+
+        if (savedInstanceState != null) {
+            pendingPhotoPath = savedInstanceState.getString(KEY_PENDING_PHOTO_PATH)
+            capturedPhotoPath = savedInstanceState.getString(KEY_CAPTURED_PHOTO_PATH)
+            baseStepCount = savedInstanceState.getInt(KEY_STEP_COUNT, 0)
+            stepCount = baseStepCount
+            isMuted = savedInstanceState.getBoolean(KEY_IS_MUTED, false)
+            isTestMode = savedInstanceState.getBoolean(KEY_IS_TEST_MODE, false)
+            shouldRing = savedInstanceState.getBoolean(KEY_SHOULD_RING, false)
+            isAutoSilenced = savedInstanceState.getBoolean(KEY_IS_AUTO_SILENCED, false)
+            hasRequestedActivityRecognition =
+                savedInstanceState.getBoolean(KEY_REQUESTED_ACTIVITY_RECOGNITION, false)
+            nfcMismatchMessage = savedInstanceState.getString(KEY_NFC_MISMATCH)
+        } else {
+            isTestMode = intent.getBooleanExtra(AlarmScheduler.EXTRA_TEST_MODE, false)
+            shouldRing = intent.getBooleanExtra(AlarmScheduler.EXTRA_SHOULD_RING, isTestMode)
+        }
+
+        val reminderId = savedInstanceState?.getString(KEY_REMINDER_ID)
+            ?: intent.getStringExtra(AlarmScheduler.EXTRA_REMINDER_ID)
         val loaded = reminderId?.let { repo.getById(it) }
-        if (loaded == null || loaded.isCompleted) {
+        if (loaded == null || (loaded.isCompleted && !isTestMode)) {
             finish()
             return
         }
         reminderState = loaded
+        nfcSupported = NfcHelper.isSupported(this)
+        nfcEnabled = NfcHelper.isEnabled(this)
 
-        stepTracker = StepTracker(this) { count, fallback ->
-            stepCount = count
+        stepTracker = StepTracker(this) { deltaCount, fallback ->
+            val totalSteps = baseStepCount + deltaCount
+            stepCount = totalSteps
             usingStepFallback = fallback
             val current = reminderState ?: return@StepTracker
-            if (current.proofType == ProofType.STEPS && count >= current.requiredSteps) {
-                completeAndFinish(current.id, "Walked $count steps")
+            if (current.proofType == ProofType.STEPS && totalSteps >= current.requiredSteps) {
+                completeAndFinish(current.id, "Walked $totalSteps steps")
             }
         }
 
-        if (loaded.proofType == ProofType.STEPS) {
-            startStepTrackingWithPermission()
+        if (loaded.proofType == ProofType.NFC) {
+            requestKeyguardDismissIfLocked()
         }
-
-        startRampingAlarm()
 
         setContent {
             NudgeTheme {
-                val reminder = reminderState ?: return@NudgeTheme
+                val allReminders by repo.reminders.collectAsState()
+                val activeSnapshot = reminderState
+                val liveReminder = if (isTestMode) {
+                    activeSnapshot
+                } else {
+                    activeSnapshot?.id?.let { id -> allReminders.firstOrNull { it.id == id } }
+                }
+
+                LaunchedEffect(liveReminder, isTestMode) {
+                    if (!isTestMode && activeSnapshot != null) {
+                        if (liveReminder == null || liveReminder.isCompleted) {
+                            stopAlarmMedia()
+                            stepTracker?.stop()
+                            cleanupProofFiles()
+                            finish()
+                        } else {
+                            reminderState = liveReminder
+                        }
+                    }
+                }
+
+                LaunchedEffect(liveReminder?.proofType) {
+                    updateNfcForegroundDispatch()
+                    if (liveReminder?.proofType != ProofType.STEPS) {
+                        stepTracker?.stop()
+                    }
+                }
+
+                val reminder = liveReminder ?: return@NudgeTheme
+
+                BackHandler(enabled = reminder.proofType != ProofType.NONE && !isTestMode) {
+                    Toast.makeText(
+                        this@AlarmAlertActivity,
+                        "Complete proof, use override, or snooze",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+
                 Surface(
                     color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxSize()
@@ -172,6 +290,24 @@ class AlarmAlertActivity : ComponentActivity() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        if (isTestMode) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "TEST PREVIEW — won't change your real reminder",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.height(8.dp))
                         Icon(
                             imageVector = Icons.Rounded.NotificationsActive,
@@ -204,9 +340,13 @@ class AlarmAlertActivity : ComponentActivity() {
                             )
                         }
 
-                        if (!isMuted) {
+                        if (shouldRing && !isMuted) {
                             TextButton(onClick = { muteAlarm() }) {
-                                Icon(Icons.Rounded.VolumeOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Rounded.VolumeOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(Modifier.width(6.dp))
                                 Text("Mute sound while I finish")
                             }
@@ -218,8 +358,8 @@ class AlarmAlertActivity : ComponentActivity() {
                                 photoFilePath = capturedPhotoPath,
                                 stepCount = stepCount,
                                 usingStepFallback = usingStepFallback,
-                                nfcSupported = NfcHelper.isSupported(this@AlarmAlertActivity),
-                                nfcEnabled = NfcHelper.isEnabled(this@AlarmAlertActivity),
+                                nfcSupported = nfcSupported,
+                                nfcEnabled = nfcEnabled,
                                 nfcMismatchMessage = nfcMismatchMessage,
                                 onTakePhotoClick = ::requestCameraAndLaunch,
                                 onConfirmPhotoClick = {
@@ -234,7 +374,11 @@ class AlarmAlertActivity : ComponentActivity() {
                                 onClick = { completeAndFinish(reminder.id, null) },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(Modifier.width(8.dp))
                                 Text("Mark done")
                             }
@@ -244,13 +388,36 @@ class AlarmAlertActivity : ComponentActivity() {
                             steps = reminder.microSteps,
                             onSuggestSteps = {
                                 val steps = StepBreakdownHelper.suggestSteps(reminder.title)
-                                reminderState = repo.updateMicroSteps(reminder.id, steps)
+                                if (isTestMode) {
+                                    reminderState = reminder.copy(microSteps = steps)
+                                } else {
+                                    val updated = repo.update(reminder.id) { current ->
+                                        current.copy(microSteps = steps)
+                                    }
+                                    if (updated != null) {
+                                        reminderState = updated
+                                    }
+                                }
                             },
                             onToggleStep = { stepId ->
-                                val updated = reminder.microSteps.map {
-                                    if (it.id == stepId) it.copy(done = !it.done) else it
+                                if (isTestMode) {
+                                    reminderState = reminder.copy(
+                                        microSteps = reminder.microSteps.map {
+                                            if (it.id == stepId) it.copy(done = !it.done) else it
+                                        }
+                                    )
+                                } else {
+                                    val updated = repo.update(reminder.id) { current ->
+                                        current.copy(
+                                            microSteps = current.microSteps.map {
+                                                if (it.id == stepId) it.copy(done = !it.done) else it
+                                            }
+                                        )
+                                    }
+                                    if (updated != null) {
+                                        reminderState = updated
+                                    }
                                 }
-                                reminderState = repo.updateMicroSteps(reminder.id, updated)
                             }
                         )
 
@@ -262,7 +429,11 @@ class AlarmAlertActivity : ComponentActivity() {
                                 onClick = { snoozeAndFinish(reminder.id, 10L) },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Rounded.Snooze, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Rounded.Snooze,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(Modifier.width(8.dp))
                                 Text("Snooze 10 minutes")
                             }
@@ -273,36 +444,164 @@ class AlarmAlertActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        reminderState?.id?.let { outState.putString(KEY_REMINDER_ID, it) }
+        outState.putString(KEY_PENDING_PHOTO_PATH, pendingPhotoPath)
+        outState.putString(KEY_CAPTURED_PHOTO_PATH, capturedPhotoPath)
+        outState.putInt(KEY_STEP_COUNT, stepCount)
+        outState.putBoolean(KEY_IS_MUTED, isMuted)
+        outState.putBoolean(KEY_IS_TEST_MODE, isTestMode)
+        outState.putBoolean(KEY_SHOULD_RING, shouldRing)
+        outState.putBoolean(KEY_IS_AUTO_SILENCED, isAutoSilenced)
+        outState.putBoolean(KEY_REQUESTED_ACTIVITY_RECOGNITION, hasRequestedActivityRecognition)
+        outState.putString(KEY_NFC_MISMATCH, nfcMismatchMessage)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!nfcReceiverRegistered && nfcSupported) {
+            ContextCompat.registerReceiver(
+                this,
+                nfcStateReceiver,
+                IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            nfcReceiverRegistered = true
+        }
+        if (reminderState?.proofType == ProofType.STEPS && !isFinishing) {
+            startStepTrackingWithPermission()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        NfcHelper.enableForegroundDispatch(this)
+        isActivityResumed = true
+        nfcSupported = NfcHelper.isSupported(this)
+        nfcEnabled = NfcHelper.isEnabled(this)
+        updateNfcForegroundDispatch()
+
+        if (shouldRing && !isMuted && !isAutoSilenced && !isFinishing) {
+            startRampingAlarm()
+        }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         NfcHelper.disableForegroundDispatch(this)
-        // Pause sound softly when leaving briefly (for example, to take a proof photo).
+        // Pause sound softly when leaving briefly (e.g. camera or permission dialog);
+        // onResume() restarts it cleanly if still unmuted.
         stopAlarmMedia()
         super.onPause()
     }
 
+    override fun onStop() {
+        if (nfcReceiverRegistered) {
+            try {
+                unregisterReceiver(nfcStateReceiver)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered.
+            }
+            nfcReceiverRegistered = false
+        }
+        baseStepCount = stepCount
+        stepTracker?.stop()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         stopAlarmMedia()
-        stepTracker.stop()
+        stepTracker?.stop()
+        if (isFinishing) {
+            cleanupProofFiles()
+        }
         super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val tagHex = NfcHelper.extractTagHexId(intent)
+        if (tagHex != null) {
+            handleNfcTag(tagHex)
+            return
+        }
+
+        val newReminderId = intent.getStringExtra(AlarmScheduler.EXTRA_REMINDER_ID) ?: return
+        val newTestMode = intent.getBooleanExtra(AlarmScheduler.EXTRA_TEST_MODE, false)
+        val newShouldRing = intent.getBooleanExtra(AlarmScheduler.EXTRA_SHOULD_RING, newTestMode)
+        val loaded = repo.getById(newReminderId) ?: return
+        if (loaded.isCompleted && !newTestMode) return
+
         setIntent(intent)
-        val tagHex = NfcHelper.extractTagHexId(intent) ?: return
+
+        val currentId = reminderState?.id
+        if (currentId == loaded.id && isTestMode == newTestMode) {
+            reminderState = loaded
+            if (newShouldRing && !shouldRing) {
+                shouldRing = true
+                isMuted = false
+                isAutoSilenced = false
+                if (isActivityResumed && !isFinishing) {
+                    startRampingAlarm()
+                }
+            }
+            return
+        }
+
+        // Switching to a different active reminder (or switching test/real mode).
+        stopAlarmMedia()
+        stepTracker?.stop()
+        cleanupProofFiles()
+
+        reminderState = loaded
+        isTestMode = newTestMode
+        shouldRing = newShouldRing
+        isMuted = false
+        isAutoSilenced = false
+        hasFinishedAction = false
+        hasRequestedActivityRecognition = false
+        awaitingActivityRecognitionResult = false
+        baseStepCount = 0
+        stepCount = 0
+        usingStepFallback = false
+        nfcMismatchMessage = null
+        stepTracker?.reset()
+
+        if (loaded.proofType == ProofType.STEPS) {
+            startStepTrackingWithPermission()
+        }
+        if (loaded.proofType == ProofType.NFC) {
+            requestKeyguardDismissIfLocked()
+        }
+        updateNfcForegroundDispatch()
+
+        if (shouldRing) {
+            if (isActivityResumed && !isFinishing) {
+                startRampingAlarm()
+            }
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun handleNfcTag(tagHex: String) {
         val reminder = reminderState ?: return
         if (reminder.proofType == ProofType.NFC) {
             val expected = reminder.nfcTagId
             if (expected == null || expected.equals(tagHex, ignoreCase = true)) {
+                nfcMismatchMessage = null
                 completeAndFinish(reminder.id, "NFC tag verified (${tagHex.takeLast(8)})")
             } else {
                 nfcMismatchMessage = "That tag doesn't match the paired tag (${expected.takeLast(8)})."
             }
+        }
+    }
+
+    private fun updateNfcForegroundDispatch() {
+        if (isActivityResumed && nfcEnabled && reminderState?.proofType == ProofType.NFC) {
+            NfcHelper.enableForegroundDispatch(this)
+        } else {
+            NfcHelper.disableForegroundDispatch(this)
         }
     }
 
@@ -314,33 +613,45 @@ class AlarmAlertActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun startRampingAlarm() {
+        stopAlarmMedia()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        var player: MediaPlayer? = null
         try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-            mediaPlayer = MediaPlayer().apply {
-                setAudioAttributes(attrs)
-                setDataSource(this@AlarmAlertActivity, uri)
-                isLooping = true
-                setVolume(0.08f, 0.08f)
-                prepare()
-                start()
+            if (uri != null) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                requestAlarmAudioFocus(attrs)
+                player = MediaPlayer().apply {
+                    setAudioAttributes(attrs)
+                    setDataSource(this@AlarmAlertActivity, uri)
+                    isLooping = true
+                    setVolume(0.08f, 0.08f)
+                    prepare()
+                    start()
+                }
+                mediaPlayer = player
+                volumeStep = 1
+                handler.postDelayed(volumeRampRunnable, 1_000L)
             }
-            volumeStep = 1
-            handler.postDelayed(volumeRampRunnable, 1_000L)
         } catch (_: Exception) {
-            // Gracefully stay silent if no alarm ringtone is available.
+            try {
+                player?.release()
+            } catch (_: Exception) {
+                // Ignore release errors.
+            }
+            mediaPlayer = null
+            abandonAlarmAudioFocus()
         }
 
         vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -352,19 +663,63 @@ class AlarmAlertActivity : ComponentActivity() {
         }
         try {
             val pattern = longArrayOf(0, 350, 450, 350, 800)
-            vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            val effect = VibrationEffect.createWaveform(pattern, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val vibrationAttrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_ALARM)
+                    .build()
+                vibrator?.vibrate(effect, vibrationAttrs)
+            } else {
+                @Suppress("DEPRECATION")
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(effect, audioAttrs)
+            }
         } catch (_: Exception) {
             // Ignore vibration failures.
+        }
+
+        handler.postDelayed(autoSilenceRunnable, AUTO_SILENCE_TIMEOUT_MS)
+    }
+
+    private fun requestAlarmAudioFocus(attrs: AudioAttributes) {
+        val manager = audioManager
+            ?: (getSystemService(Context.AUDIO_SERVICE) as? AudioManager).also { audioManager = it }
+            ?: return
+        abandonAlarmAudioFocus()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .build()
+        audioFocusRequest = request
+        try {
+            manager.requestAudioFocus(request)
+        } catch (_: Exception) {
+            // Ignore focus request failures.
+        }
+    }
+
+    private fun abandonAlarmAudioFocus() {
+        val request = audioFocusRequest ?: return
+        audioFocusRequest = null
+        try {
+            audioManager?.abandonAudioFocusRequest(request)
+        } catch (_: Exception) {
+            // Ignore abandon failures.
         }
     }
 
     private fun muteAlarm() {
         isMuted = true
         stopAlarmMedia()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun stopAlarmMedia() {
         handler.removeCallbacks(volumeRampRunnable)
+        handler.removeCallbacks(autoSilenceRunnable)
         try {
             mediaPlayer?.stop()
         } catch (_: Exception) {
@@ -376,6 +731,7 @@ class AlarmAlertActivity : ComponentActivity() {
             // Ignore release errors.
         }
         mediaPlayer = null
+        abandonAlarmAudioFocus()
         try {
             vibrator?.cancel()
         } catch (_: Exception) {
@@ -384,23 +740,54 @@ class AlarmAlertActivity : ComponentActivity() {
     }
 
     private fun startStepTrackingWithPermission() {
+        if (awaitingActivityRecognitionResult) return
         val hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) ==
             PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
-            stepTracker.start(preferDetector = true)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            stepTracker?.start(preferDetector = true)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasRequestedActivityRecognition) {
+            hasRequestedActivityRecognition = true
+            awaitingActivityRecognitionResult = true
             activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+        } else {
+            stepTracker?.start(preferDetector = false)
+        }
+    }
+
+    private fun requestKeyguardDismissIfLocked(onUnlocked: (() -> Unit)? = null) {
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguardManager?.isKeyguardLocked == true) {
+            if (onUnlocked != null) {
+                keyguardManager.requestDismissKeyguard(
+                    this,
+                    object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            onUnlocked()
+                        }
+
+                        override fun onDismissError() {
+                            onUnlocked()
+                        }
+                    }
+                )
+            } else {
+                keyguardManager.requestDismissKeyguard(this, null)
+            }
+        } else {
+            onUnlocked?.invoke()
         }
     }
 
     private fun requestCameraAndLaunch() {
-        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (hasCamera) {
-            launchProofCamera()
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        requestKeyguardDismissIfLocked {
+            val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasCamera) {
+                launchProofCamera()
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
         }
     }
 
@@ -408,14 +795,70 @@ class AlarmAlertActivity : ComponentActivity() {
         val reminder = reminderState ?: return
         val proofsDir = File(cacheDir, "proofs").apply { mkdirs() }
         val photoFile = File(proofsDir, "alert_proof_${reminder.id}_${System.currentTimeMillis()}.jpg")
+        deleteFileQuietly(pendingPhotoPath)
         pendingPhotoPath = photoFile.absolutePath
-        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
-        takePictureLauncher.launch(uri)
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
+            takePictureLauncher.launch(uri)
+        } catch (_: ActivityNotFoundException) {
+            deleteFileQuietly(pendingPhotoPath)
+            pendingPhotoPath = null
+            Toast.makeText(this, "No camera app available on this device", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            deleteFileQuietly(pendingPhotoPath)
+            pendingPhotoPath = null
+            Toast.makeText(this, "Couldn't open camera right now", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openAppSettings() {
+        val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        try {
+            startActivity(settingsIntent)
+        } catch (_: ActivityNotFoundException) {
+            // No settings activity available.
+        }
+    }
+
+    private fun deleteFileQuietly(path: String?) {
+        if (path.isNullOrBlank()) return
+        try {
+            val file = File(path)
+            if (file.exists()) {
+                file.delete()
+            }
+        } catch (_: Exception) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private fun cleanupProofFiles() {
+        deleteFileQuietly(capturedPhotoPath)
+        deleteFileQuietly(pendingPhotoPath)
+        capturedPhotoPath = null
+        pendingPhotoPath = null
     }
 
     private fun completeAndFinish(reminderId: String, proofNote: String?) {
+        if (hasFinishedAction) return
+        hasFinishedAction = true
         stopAlarmMedia()
-        stepTracker.stop()
+        stepTracker?.stop()
+        cleanupProofFiles()
+
+        if (isTestMode) {
+            val msg = if (!proofNote.isNullOrBlank()) {
+                "Test preview complete ($proofNote) — real reminder unchanged"
+            } else {
+                "Test preview complete — real reminder unchanged"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
         val nextOccurrence = repo.markCompleted(reminderId, proofNote)
         AlarmScheduler.cancel(this, reminderId)
         if (nextOccurrence != null) {
@@ -425,13 +868,41 @@ class AlarmAlertActivity : ComponentActivity() {
     }
 
     private fun snoozeAndFinish(reminderId: String, minutes: Long) {
+        if (hasFinishedAction) return
+        hasFinishedAction = true
         stopAlarmMedia()
-        stepTracker.stop()
+        stepTracker?.stop()
+        cleanupProofFiles()
+
+        if (isTestMode) {
+            Toast.makeText(
+                this,
+                "Test preview snoozed (${minutes}m) — real reminder unchanged",
+                Toast.LENGTH_SHORT
+            ).show()
+            finish()
+            return
+        }
+
         AlarmScheduler.cancel(this, reminderId)
         val updated = repo.recordSnooze(reminderId, minutes)
         if (updated != null) {
             AlarmScheduler.schedule(this, updated)
         }
         finish()
+    }
+
+    companion object {
+        private const val AUTO_SILENCE_TIMEOUT_MS = 5L * 60L * 1000L
+        private const val KEY_REMINDER_ID = "key_reminder_id"
+        private const val KEY_PENDING_PHOTO_PATH = "key_pending_photo_path"
+        private const val KEY_CAPTURED_PHOTO_PATH = "key_captured_photo_path"
+        private const val KEY_STEP_COUNT = "key_step_count"
+        private const val KEY_IS_MUTED = "key_is_muted"
+        private const val KEY_IS_TEST_MODE = "key_is_test_mode"
+        private const val KEY_SHOULD_RING = "key_should_ring"
+        private const val KEY_IS_AUTO_SILENCED = "key_is_auto_silenced"
+        private const val KEY_REQUESTED_ACTIVITY_RECOGNITION = "key_requested_activity_recognition"
+        private const val KEY_NFC_MISMATCH = "key_nfc_mismatch"
     }
 }

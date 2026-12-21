@@ -7,17 +7,35 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.nudge.reminders.data.ReminderRepository
+import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.UrgencyLevel
 
 object AlarmScheduler {
 
     const val EXTRA_REMINDER_ID = "extra_reminder_id"
     const val EXTRA_IS_FOLLOW_UP = "extra_is_follow_up"
+    const val EXTRA_TEST_MODE = "extra_test_mode"
+    const val EXTRA_SHOULD_RING = "extra_should_ring"
+
+    private const val STALE_OVERDUE_WINDOW_MS = 24L * 60L * 60L * 1000L
+    private const val INITIAL_OVERDUE_DELAY_MS = 5_000L
+    private const val OVERDUE_STAGGER_STEP_MS = 15_000L
 
     fun canScheduleExact(context: Context): Boolean {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             alarmManager.canScheduleExactAlarms()
+        } else {
+            true
+        }
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val notificationManager =
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.canUseFullScreenIntent()
         } else {
             true
         }
@@ -38,10 +56,21 @@ object AlarmScheduler {
         scheduleInternal(context, reminder.id, triggerAt, isFollowUp = true)
     }
 
+    fun cancelFollowUp(context: Context, reminderId: String) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val followUpIntent = buildPendingIntent(context, reminderId, isFollowUp = true)
+        alarmManager.cancel(followUpIntent)
+        followUpIntent.cancel()
+    }
+
     fun cancel(context: Context, reminderId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        alarmManager.cancel(buildPendingIntent(context, reminderId, isFollowUp = false))
-        alarmManager.cancel(buildPendingIntent(context, reminderId, isFollowUp = true))
+        val primaryIntent = buildPendingIntent(context, reminderId, isFollowUp = false)
+        val followUpIntent = buildPendingIntent(context, reminderId, isFollowUp = true)
+        alarmManager.cancel(primaryIntent)
+        alarmManager.cancel(followUpIntent)
+        primaryIntent.cancel()
+        followUpIntent.cancel()
 
         val notificationManager =
             context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -51,11 +80,41 @@ object AlarmScheduler {
     fun rescheduleAll(context: Context) {
         val repo = ReminderRepository.getInstance(context)
         val now = System.currentTimeMillis()
+        var overdueIndex = 0
+
         repo.getAll()
             .filter { !it.isCompleted }
             .forEach { reminder ->
-                val target = if (reminder.triggerAtMillis < now) now + 5_000L else reminder.triggerAtMillis
-                scheduleInternal(context, reminder.id, target, isFollowUp = false)
+                if (reminder.triggerAtMillis >= now) {
+                    val target = maxOf(reminder.triggerAtMillis, now + 1_000L)
+                    scheduleInternal(context, reminder.id, target, isFollowUp = false)
+                } else {
+                    val overdueMs = now - reminder.triggerAtMillis
+                    val isRecent = overdueMs <= STALE_OVERDUE_WINDOW_MS
+                    val isUrgent = reminder.urgency == UrgencyLevel.URGENT
+                    if (!isRecent && !isUrgent) {
+                        return@forEach
+                    }
+
+                    val isFollowUp = reminder.followUpCount > 0
+                    if (isFollowUp) {
+                        if (!reminder.escalationEnabled) {
+                            return@forEach
+                        }
+                        val priorDelay = EscalationEngine.nextFollowUpDelayMinutes(
+                            stage = reminder.escalationStage,
+                            urgency = reminder.urgency,
+                            followUpCount = (reminder.followUpCount - 1).coerceAtLeast(0)
+                        )
+                        if (priorDelay == null) {
+                            return@forEach
+                        }
+                    }
+
+                    val target = now + INITIAL_OVERDUE_DELAY_MS + overdueIndex * OVERDUE_STAGGER_STEP_MS
+                    overdueIndex += 1
+                    scheduleInternal(context, reminder.id, target, isFollowUp = isFollowUp)
+                }
             }
     }
 
@@ -101,7 +160,7 @@ object AlarmScheduler {
             putExtra(EXTRA_REMINDER_ID, reminderId)
             putExtra(EXTRA_IS_FOLLOW_UP, isFollowUp)
         }
-        val requestCode = (reminderId.hashCode() and 0x3FFFFFFF) + if (isFollowUp) 1 else 0
+        val requestCode = (reminderId.hashCode() and 0x3FFFFFFF) * 2 + if (isFollowUp) 1 else 0
         return PendingIntent.getBroadcast(
             context,
             requestCode,

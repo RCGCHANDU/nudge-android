@@ -1,10 +1,14 @@
 package com.nudge.reminders.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,7 +17,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
@@ -35,7 +43,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,13 +52,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.nudge.reminders.model.MicroStep
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+
+private sealed interface PhotoLoadState {
+    data object None : PhotoLoadState
+    data object Loading : PhotoLoadState
+    data class Ready(val bitmap: Bitmap) : PhotoLoadState
+    data object Failed : PhotoLoadState
+}
 
 @Composable
 fun ProofChallengeCard(
@@ -63,10 +82,11 @@ fun ProofChallengeCard(
     onTakePhotoClick: () -> Unit,
     onConfirmPhotoClick: () -> Unit,
     onOverrideDismiss: (reason: String) -> Unit,
-    onCancel: (() -> Unit)? = null
+    onCancel: (() -> Unit)? = null,
+    scrollable: Boolean = true
 ) {
-    var showOverride by remember { mutableStateOf(false) }
-    var overrideReason by remember { mutableStateOf("") }
+    var showOverride by rememberSaveable(reminder.id) { mutableStateOf(false) }
+    var overrideReason by rememberSaveable(reminder.id) { mutableStateOf("") }
 
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -74,82 +94,101 @@ fun ProofChallengeCard(
         tonalElevation = 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            when (reminder.proofType) {
-                ProofType.PHOTO -> PhotoProofSection(
-                    photoFilePath = photoFilePath,
-                    onTakePhotoClick = onTakePhotoClick,
-                    onConfirmPhotoClick = onConfirmPhotoClick
-                )
-                ProofType.STEPS -> StepProofSection(
-                    stepCount = stepCount,
-                    targetSteps = reminder.requiredSteps,
-                    usingFallback = usingStepFallback
-                )
-                ProofType.NFC -> NfcProofSection(
-                    pairedTagId = reminder.nfcTagId,
-                    nfcSupported = nfcSupported,
-                    nfcEnabled = nfcEnabled,
-                    mismatchMessage = nfcMismatchMessage
-                )
-                ProofType.NONE -> Unit
-            }
-
-            if (showOverride) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Write a quick reason (at least 8 characters) to dismiss without proof:",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = overrideReason,
-                        onValueChange = { overrideReason = it },
-                        placeholder = { Text("e.g. Already out of the house") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(onClick = { showOverride = false }) {
-                            Text("Back")
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val enableInternalScroll = scrollable && constraints.hasBoundedHeight
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (enableInternalScroll) {
+                            Modifier.verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { onOverrideDismiss(overrideReason.trim()) },
-                            enabled = overrideReason.trim().length >= 8
-                        ) {
-                            Text("Dismiss")
-                        }
-                    }
+                    )
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (reminder.proofType) {
+                    ProofType.PHOTO -> PhotoProofSection(
+                        photoFilePath = photoFilePath,
+                        onTakePhotoClick = onTakePhotoClick,
+                        onConfirmPhotoClick = onConfirmPhotoClick
+                    )
+                    ProofType.STEPS -> StepProofSection(
+                        stepCount = stepCount,
+                        targetSteps = reminder.requiredSteps,
+                        usingFallback = usingStepFallback
+                    )
+                    ProofType.NFC -> NfcProofSection(
+                        pairedTagId = reminder.nfcTagId,
+                        nfcSupported = nfcSupported,
+                        nfcEnabled = nfcEnabled,
+                        mismatchMessage = nfcMismatchMessage
+                    )
+                    ProofType.NONE -> Unit
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (onCancel != null) Arrangement.SpaceBetween else Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (onCancel != null) {
-                        TextButton(onClick = onCancel) {
-                            Text("Later")
-                        }
-                    }
-                    TextButton(onClick = { showOverride = true }) {
+
+                if (showOverride) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = "Can't prove right now?",
+                            text = "Write a quick reason (at least 8 characters) to dismiss without proof:",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        OutlinedTextField(
+                            value = overrideReason,
+                            onValueChange = { overrideReason = it },
+                            placeholder = { Text("e.g. Already out of the house") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    val trimmed = overrideReason.trim()
+                                    if (trimmed.length >= 8) {
+                                        onOverrideDismiss(trimmed)
+                                    }
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { showOverride = false }) {
+                                Text("Back")
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onOverrideDismiss(overrideReason.trim()) },
+                                enabled = overrideReason.trim().length >= 8
+                            ) {
+                                Text("Dismiss")
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (onCancel != null) Arrangement.SpaceBetween else Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (onCancel != null) {
+                            TextButton(onClick = onCancel) {
+                                Text("Later")
+                            }
+                        }
+                        TextButton(onClick = { showOverride = true }) {
+                            Text(
+                                text = "Can't prove right now?",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -163,13 +202,21 @@ private fun PhotoProofSection(
     onTakePhotoClick: () -> Unit,
     onConfirmPhotoClick: () -> Unit
 ) {
-    val bitmap = remember(photoFilePath) {
-        photoFilePath?.let { path ->
-            val file = File(path)
-            if (file.exists() && file.length() > 0L) {
-                BitmapFactory.decodeFile(path)
+    val photoState by produceState<PhotoLoadState>(
+        initialValue = if (photoFilePath.isNullOrBlank()) PhotoLoadState.None else PhotoLoadState.Loading,
+        key1 = photoFilePath
+    ) {
+        if (photoFilePath.isNullOrBlank()) {
+            value = PhotoLoadState.None
+        } else {
+            value = PhotoLoadState.Loading
+            val decoded = withContext(Dispatchers.IO) {
+                decodeSampledOrientedBitmap(photoFilePath, maxDimPx = 1024)
+            }
+            value = if (decoded != null) {
+                PhotoLoadState.Ready(decoded)
             } else {
-                null
+                PhotoLoadState.Failed
             }
         }
     }
@@ -191,46 +238,142 @@ private fun PhotoProofSection(
         textAlign = TextAlign.Center
     )
 
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Proof photo preview",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(180.dp)
-                .clip(RoundedCornerShape(16.dp))
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            OutlinedButton(
-                onClick = onTakePhotoClick,
-                modifier = Modifier.weight(1f)
+    when (val state = photoState) {
+        is PhotoLoadState.Loading -> {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
             ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Retake")
+                CircularProgressIndicator(modifier = Modifier.size(32.dp))
             }
+        }
+        is PhotoLoadState.Ready -> {
+            Image(
+                bitmap = state.bitmap.asImageBitmap(),
+                contentDescription = "Proof photo preview",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(RoundedCornerShape(16.dp))
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onTakePhotoClick,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Retake")
+                }
+                Button(
+                    onClick = onConfirmPhotoClick,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("All done")
+                }
+            }
+        }
+        is PhotoLoadState.Failed -> {
+            Text(
+                text = "Couldn't load photo preview — please try taking it again.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center
+            )
             Button(
-                onClick = onConfirmPhotoClick,
-                modifier = Modifier.weight(1f)
+                onClick = onTakePhotoClick,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("All done")
+                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Retake photo")
             }
         }
-    } else {
-        Button(
-            onClick = onTakePhotoClick,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Open camera")
+        is PhotoLoadState.None -> {
+            Button(
+                onClick = onTakePhotoClick,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Open camera")
+            }
         }
+    }
+}
+
+private fun decodeSampledOrientedBitmap(path: String, maxDimPx: Int): Bitmap? {
+    val file = File(path)
+    if (!file.exists() || file.length() <= 0L) return null
+
+    return try {
+        val boundsOpts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(path, boundsOpts)
+        val rawWidth = boundsOpts.outWidth
+        val rawHeight = boundsOpts.outHeight
+        if (rawWidth <= 0 || rawHeight <= 0) return null
+
+        var sampleSize = 1
+        while ((rawWidth / sampleSize) > maxDimPx || (rawHeight / sampleSize) > maxDimPx) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
+
+        val orientation = try {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return decoded
+        }
+
+        val transformed = Bitmap.createBitmap(
+            decoded, 0, 0, decoded.width, decoded.height, matrix, true
+        )
+        if (transformed !== decoded) {
+            decoded.recycle()
+        }
+        transformed
+    } catch (_: OutOfMemoryError) {
+        null
+    } catch (_: Exception) {
+        null
     }
 }
 

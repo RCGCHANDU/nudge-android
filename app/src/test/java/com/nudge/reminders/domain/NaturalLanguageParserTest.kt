@@ -6,8 +6,10 @@ import com.nudge.reminders.model.UrgencyLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 
 class NaturalLanguageParserTest {
@@ -40,6 +42,7 @@ class NaturalLanguageParserTest {
             "Stretch in 20 mins walk 25 steps",
             fixedNow
         )
+        assertEquals("Stretch", result.title)
         assertEquals(ProofType.STEPS, result.proofType)
         assertEquals(25, result.requiredSteps)
         val scheduled = ZonedDateTime.ofInstant(Instant.ofEpochMilli(result.triggerAtMillis), zone)
@@ -69,6 +72,7 @@ class NaturalLanguageParserTest {
             "Lock front door in 1h 30m nfc tag",
             fixedNow
         )
+        assertEquals("Lock front door", result.title)
         assertEquals(ProofType.NFC, result.proofType)
         val scheduled = ZonedDateTime.ofInstant(Instant.ofEpochMilli(result.triggerAtMillis), zone)
         assertEquals(11, scheduled.hour)
@@ -80,5 +84,225 @@ class NaturalLanguageParserTest {
         val result = NaturalLanguageParser.parse("Call mom", fixedNow)
         assertEquals("Call mom", result.title)
         assertTrue(result.triggerAtMillis > fixedNow.toInstant().toEpochMilli())
+    }
+
+    @Test
+    fun parsesVoiceDottedAmPmFormats() {
+        val pmResult = NaturalLanguageParser.parse("Pay bill tomorrow at 6 p.m.", fixedNow)
+        assertEquals("Pay bill", pmResult.title)
+        val pmScheduled = ZonedDateTime.ofInstant(Instant.ofEpochMilli(pmResult.triggerAtMillis), zone)
+        assertEquals(22, pmScheduled.dayOfMonth)
+        assertEquals(18, pmScheduled.hour)
+        assertEquals(0, pmScheduled.minute)
+
+        val amResult = NaturalLanguageParser.parse("Take meds at 8:30 a.m.", fixedNow)
+        assertEquals("Take meds", amResult.title)
+        val amScheduled = ZonedDateTime.ofInstant(Instant.ofEpochMilli(amResult.triggerAtMillis), zone)
+        assertEquals(22, amScheduled.dayOfMonth)
+        assertEquals(8, amScheduled.hour)
+        assertEquals(30, amScheduled.minute)
+    }
+
+    @Test
+    fun appliesPartOfDayHintsToBareHours() {
+        val tonight = NaturalLanguageParser.parse("Dinner tonight at 8", fixedNow)
+        assertEquals("Dinner", tonight.title)
+        val tonightDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(tonight.triggerAtMillis), zone)
+        assertEquals(21, tonightDt.dayOfMonth)
+        assertEquals(20, tonightDt.hour)
+        assertEquals(0, tonightDt.minute)
+
+        val afternoon = NaturalLanguageParser.parse("Meeting tomorrow afternoon at 3", fixedNow)
+        assertEquals("Meeting", afternoon.title)
+        val afternoonDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(afternoon.triggerAtMillis), zone)
+        assertEquals(22, afternoonDt.dayOfMonth)
+        assertEquals(15, afternoonDt.hour)
+        assertEquals(0, afternoonDt.minute)
+
+        val everyNight = NaturalLanguageParser.parse("Lock door every night at 10", fixedNow)
+        assertEquals("Lock door", everyNight.title)
+        assertEquals(RepeatRule.DAILY, everyNight.repeatRule)
+        val nightDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(everyNight.triggerAtMillis), zone)
+        assertEquals(21, nightDt.dayOfMonth)
+        assertEquals(22, nightDt.hour)
+        assertEquals(0, nightDt.minute)
+    }
+
+    @Test
+    fun advancesPastExplicitDateAndTimeIntoFuture() {
+        val todayPast = NaturalLanguageParser.parse("Call mom today at 8am", fixedNow)
+        assertEquals("Call mom", todayPast.title)
+        val todayPastDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(todayPast.triggerAtMillis), zone)
+        assertEquals(22, todayPastDt.dayOfMonth)
+        assertEquals(8, todayPastDt.hour)
+
+        val tonightMidnight = NaturalLanguageParser.parse("Lock door tonight at midnight", fixedNow)
+        assertEquals("Lock door", tonightMidnight.title)
+        val midnightDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(tonightMidnight.triggerAtMillis), zone)
+        assertEquals(22, midnightDt.dayOfMonth)
+        assertEquals(0, midnightDt.hour)
+        assertEquals(0, midnightDt.minute)
+
+        val pastMonday = NaturalLanguageParser.parse("Call doctor Monday at 8am", fixedNow)
+        assertEquals("Call doctor", pastMonday.title)
+        val pastMondayDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(pastMonday.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, pastMondayDt.dayOfWeek)
+        assertEquals(28, pastMondayDt.dayOfMonth)
+        assertEquals(8, pastMondayDt.hour)
+
+        val everyMondayPast9 = NaturalLanguageParser.parse("Take out trash every Monday", fixedNow)
+        assertEquals("Take out trash", everyMondayPast9.title)
+        assertEquals(RepeatRule.WEEKLY, everyMondayPast9.repeatRule)
+        val everyMonDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(everyMondayPast9.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, everyMonDt.dayOfWeek)
+        assertEquals(28, everyMonDt.dayOfMonth)
+        assertEquals(9, everyMonDt.hour)
+    }
+
+    @Test
+    fun doesNotHijackOrdinaryWordsForProofOrUrgency() {
+        val walkDogs = NaturalLanguageParser.parse("Walk 2 dogs at 6pm", fixedNow)
+        assertEquals("Walk 2 dogs", walkDogs.title)
+        assertEquals(ProofType.NONE, walkDogs.proofType)
+
+        val walkTheDog = NaturalLanguageParser.parse("Walk the dog at 6pm", fixedNow)
+        assertEquals("Walk the dog", walkTheDog.title)
+        assertEquals(ProofType.NONE, walkTheDog.proofType)
+
+        val reviewSteps = NaturalLanguageParser.parse("Review next steps at 4pm", fixedNow)
+        assertEquals("Review next steps", reviewSteps.title)
+        assertEquals(ProofType.NONE, reviewSteps.proofType)
+
+        val getUp = NaturalLanguageParser.parse("Get up at 7am", fixedNow)
+        assertEquals("Get up", getUp.title)
+        assertEquals(ProofType.NONE, getUp.proofType)
+
+        val cameraRepair = NaturalLanguageParser.parse("Pick up camera from repair", fixedNow)
+        assertEquals("Pick up camera from repair", cameraRepair.title)
+        assertEquals(ProofType.NONE, cameraRepair.proofType)
+
+        val takePicture = NaturalLanguageParser.parse("Take a picture at 6pm", fixedNow)
+        assertEquals("Take a picture", takePicture.title)
+        assertEquals(ProofType.NONE, takePicture.proofType)
+
+        val takePhoto = NaturalLanguageParser.parse("Take a photo", fixedNow)
+        assertEquals("Take a photo", takePhoto.title)
+        assertEquals(ProofType.NONE, takePhoto.proofType)
+
+        val urgentCare = NaturalLanguageParser.parse("Go to urgent care at 3pm", fixedNow)
+        assertEquals("Go to urgent care", urgentCare.title)
+        assertEquals(UrgencyLevel.CALM, urgentCare.urgency)
+    }
+
+    @Test
+    fun parsesExplicitProofPhrasesClampsLargeStepsAndStripsDontForgetTo() {
+        val largeSteps = NaturalLanguageParser.parse("Walk 1000 steps at 6pm", fixedNow)
+        assertEquals(ProofType.STEPS, largeSteps.proofType)
+        assertEquals(500, largeSteps.requiredSteps)
+
+        val stepProof = NaturalLanguageParser.parse("Stretch in 10 mins step proof", fixedNow)
+        assertEquals("Stretch", stepProof.title)
+        assertEquals(ProofType.STEPS, stepProof.proofType)
+        assertEquals(15, stepProof.requiredSteps)
+
+        val photoProof = NaturalLanguageParser.parse("Turn off stove in 20m photo proof", fixedNow)
+        assertEquals("Turn off stove", photoProof.title)
+        assertEquals(ProofType.PHOTO, photoProof.proofType)
+
+        val withPicture = NaturalLanguageParser.parse("Lock door at 9pm with a picture", fixedNow)
+        assertEquals("Lock door", withPicture.title)
+        assertEquals(ProofType.PHOTO, withPicture.proofType)
+
+        val snapPic = NaturalLanguageParser.parse("Check oven at 8pm snap a pic", fixedNow)
+        assertEquals("Check oven", snapPic.title)
+        assertEquals(ProofType.PHOTO, snapPic.proofType)
+
+        val dontForget = NaturalLanguageParser.parse("Don't forget to call mom at 5pm", fixedNow)
+        assertEquals("Call mom", dontForget.title)
+        assertEquals(UrgencyLevel.URGENT, dontForget.urgency)
+    }
+
+    @Test
+    fun handlesHyphenatedPlacesInvalidFirstTimeAndPhrasalVerbs() {
+        val sevenEleven = NaturalLanguageParser.parse("Stop at 7-Eleven at 6pm", fixedNow)
+        assertEquals("Stop at 7-Eleven", sevenEleven.title)
+        val sevenDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(sevenEleven.triggerAtMillis), zone)
+        assertEquals(18, sevenDt.hour)
+        assertEquals(0, sevenDt.minute)
+
+        val invalidFirst = NaturalLanguageParser.parse("Meeting at 15pm actually at 6pm", fixedNow)
+        val invalidDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(invalidFirst.triggerAtMillis), zone)
+        assertEquals(18, invalidDt.hour)
+        assertEquals(0, invalidDt.minute)
+
+        assertEquals("Turn oven on", NaturalLanguageParser.parse("Turn oven on at 6pm", fixedNow).title)
+        assertEquals("Check in", NaturalLanguageParser.parse("Check in at 5pm", fixedNow).title)
+        assertEquals("Wake up", NaturalLanguageParser.parse("Wake up at 7am", fixedNow).title)
+        assertEquals("Work out", NaturalLanguageParser.parse("Work out at 6pm", fixedNow).title)
+    }
+
+    @Test
+    fun guardsHugeRelativeOffsetsAndPreservesSecondsOnShortTimers() {
+        val overflowMin = NaturalLanguageParser.parse("Call mom in 99999999999999999999m", fixedNow)
+        assertEquals("Call mom", overflowMin.title)
+        assertTrue(overflowMin.triggerAtMillis > fixedNow.toInstant().toEpochMilli())
+
+        val overflowHours = NaturalLanguageParser.parse("Call mom in 3000000000000h", fixedNow)
+        assertEquals("Call mom", overflowHours.title)
+        assertTrue(overflowHours.triggerAtMillis > fixedNow.toInstant().toEpochMilli())
+
+        val at55Seconds = ZonedDateTime.of(2026, 12, 21, 10, 0, 55, 0, zone)
+        val oneMin = NaturalLanguageParser.parse("Check timer in 1 min", at55Seconds)
+        assertEquals(at55Seconds.plusMinutes(1).toInstant().toEpochMilli(), oneMin.triggerAtMillis)
+
+        val zeroMin = NaturalLanguageParser.parse("Check timer in 0 mins", at55Seconds)
+        assertTrue(zeroMin.triggerAtMillis >= at55Seconds.plusMinutes(1).toInstant().toEpochMilli())
+    }
+
+    @Test
+    fun appliesWeekdaysSkipToRelativeTimeAndHandlesMultiWeekday() {
+        // Saturday Dec 26, 2026 10:00 AM UTC
+        val saturday = ZonedDateTime.of(2026, 12, 26, 10, 0, 0, 0, zone)
+        val relWeekday = NaturalLanguageParser.parse("Stretch in 20 mins every weekday", saturday)
+        assertEquals(RepeatRule.WEEKDAYS, relWeekday.repeatRule)
+        val relDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(relWeekday.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, relDt.dayOfWeek)
+        assertEquals(28, relDt.dayOfMonth)
+        assertEquals(10, relDt.hour)
+        assertEquals(20, relDt.minute)
+
+        // Monday 10 AM: Monday 7am passed, so Wednesday 7am is soonest; title has no stray "and"
+        val multiMonNow = NaturalLanguageParser.parse("Gym every Monday and Wednesday at 7am", fixedNow)
+        assertEquals("Gym", multiMonNow.title)
+        assertEquals(RepeatRule.WEEKLY, multiMonNow.repeatRule)
+        val wedDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(multiMonNow.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.WEDNESDAY, wedDt.dayOfWeek)
+        assertEquals(23, wedDt.dayOfMonth)
+        assertEquals(7, wedDt.hour)
+
+        // Sunday 10 AM: Monday 7am is sooner than Wednesday 7am
+        val sunday = ZonedDateTime.of(2026, 12, 20, 10, 0, 0, 0, zone)
+        val multiSunNow = NaturalLanguageParser.parse("Gym every Monday and Wednesday at 7am", sunday)
+        assertEquals("Gym", multiSunNow.title)
+        val monDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(multiSunNow.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, monDt.dayOfWeek)
+        assertEquals(21, monDt.dayOfMonth)
+        assertEquals(7, monDt.hour)
+    }
+
+    @Test
+    fun resolvesDstFallBackAmbiguousHourOnSameNight() {
+        val ny = ZoneId.of("America/New_York")
+        // Sunday Nov 1, 2026 at 1:15 AM EST (-05:00), after clocks fell back from 2:00 AM EDT
+        val afterFallBack = ZonedDateTime.of(2026, 11, 1, 1, 15, 0, 0, ny).withLaterOffsetAtOverlap()
+        assertEquals(ZoneOffset.ofHours(-5), afterFallBack.offset)
+
+        val result = NaturalLanguageParser.parse("Check oven at 1:30am", afterFallBack)
+        assertEquals("Check oven", result.title)
+        val scheduled = ZonedDateTime.ofInstant(Instant.ofEpochMilli(result.triggerAtMillis), ny)
+        assertEquals(1, scheduled.dayOfMonth)
+        assertEquals(1, scheduled.hour)
+        assertEquals(30, scheduled.minute)
+        assertEquals(ZoneOffset.ofHours(-5), scheduled.offset)
     }
 }

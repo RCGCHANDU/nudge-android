@@ -15,6 +15,9 @@ import com.nudge.reminders.model.UrgencyLevel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 
 enum class ReminderTab(val label: String) {
@@ -65,10 +68,11 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onInputChanged(text: String) {
         _inputText.value = text
-        _parsedPreview.value = if (text.isBlank()) {
-            null
+        if (text.isBlank()) {
+            _overrides.value = DraftOverrides()
+            _parsedPreview.value = null
         } else {
-            applyOverrides(NaturalLanguageParser.parse(text), _overrides.value)
+            _parsedPreview.value = applyOverrides(NaturalLanguageParser.parse(text), _overrides.value)
         }
     }
 
@@ -97,6 +101,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         if (raw.isEmpty()) return
 
         val parsed = applyOverrides(NaturalLanguageParser.parse(raw), _overrides.value)
+        val triggerZdt = Instant.ofEpochMilli(parsed.triggerAtMillis).atZone(ZoneId.systemDefault())
         val reminder = Reminder(
             id = UUID.randomUUID().toString(),
             title = parsed.title.ifBlank { raw },
@@ -105,7 +110,9 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             proofType = parsed.proofType,
             requiredSteps = parsed.requiredSteps,
             repeatRule = parsed.repeatRule,
-            escalationEnabled = true
+            escalationEnabled = true,
+            anchorHour = triggerZdt.hour,
+            anchorMinute = triggerZdt.minute
         )
         repo.upsert(reminder)
         AlarmScheduler.schedule(getApplication(), reminder)
@@ -122,27 +129,30 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openDetail(reminderId: String) {
+        if (_pairingReminderId.value != null && _pairingReminderId.value != reminderId) {
+            _pairingReminderId.value = null
+        }
         _detailReminderId.value = reminderId
     }
 
     fun closeDetail() {
-        if (_pairingReminderId.value == _detailReminderId.value) {
-            _pairingReminderId.value = null
-        }
+        _pairingReminderId.value = null
         _detailReminderId.value = null
+    }
+
+    fun restoreProofReminder(reminderId: String?) {
+        if (reminderId.isNullOrBlank()) return
+        val reminder = repo.getById(reminderId)
+        if (reminder != null && !reminder.isCompleted) {
+            _proofReminderId.value = reminderId
+        }
     }
 
     fun onCheckTapped(reminder: Reminder) {
         if (reminder.isCompleted) {
-            val reopened = reminder.copy(
-                isCompleted = false,
-                completedAtMillis = null,
-                triggerAtMillis = maxOf(reminder.triggerAtMillis, System.currentTimeMillis() + 30 * 60_000L),
-                escalationStage = 0,
-                snoozeCount = 0
-            )
-            repo.upsert(reopened)
+            val reopened = repo.reopen(reminder.id) ?: return
             AlarmScheduler.schedule(getApplication(), reopened)
+            _statusMessage.value = "Reopened \"${reopened.title}\""
             return
         }
         if (reminder.proofType != ProofType.NONE) {
@@ -157,6 +167,13 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun completeReminder(reminderId: String, proofNote: String?) {
+        val existing = repo.getById(reminderId)
+        if (existing == null || existing.isCompleted) {
+            if (_proofReminderId.value == reminderId) {
+                _proofReminderId.value = null
+            }
+            return
+        }
         val nextOccurrence = repo.markCompleted(reminderId, proofNote)
         AlarmScheduler.cancel(getApplication(), reminderId)
         if (nextOccurrence != null) {
@@ -171,9 +188,9 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun snoozeReminder(reminderId: String, minutes: Long = 10L) {
-        AlarmScheduler.cancel(getApplication(), reminderId)
         val updated = repo.recordSnooze(reminderId, minutes)
         if (updated != null) {
+            AlarmScheduler.cancel(getApplication(), reminderId)
             AlarmScheduler.schedule(getApplication(), updated)
             _statusMessage.value = if (updated.snoozeCount >= 2 && updated.microSteps.isEmpty()) {
                 "Snoozed ${minutes}m — tap it to break into tiny steps"
@@ -189,50 +206,116 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteReminder(reminderId: String) {
         AlarmScheduler.cancel(getApplication(), reminderId)
         repo.delete(reminderId)
+        if (_proofReminderId.value == reminderId) {
+            _proofReminderId.value = null
+        }
+        if (_pairingReminderId.value == reminderId) {
+            _pairingReminderId.value = null
+        }
         closeDetail()
         _statusMessage.value = "Deleted"
     }
 
     fun generateStarterSteps(reminderId: String) {
-        val reminder = repo.getById(reminderId) ?: return
-        val steps = StepBreakdownHelper.suggestSteps(reminder.title)
-        repo.updateMicroSteps(reminderId, steps)
+        repo.update(reminderId) { current ->
+            if (current.microSteps.isNotEmpty()) {
+                current
+            } else {
+                current.copy(microSteps = StepBreakdownHelper.suggestSteps(current.title))
+            }
+        }
     }
 
     fun addCustomStep(reminderId: String, text: String) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
-        val reminder = repo.getById(reminderId) ?: return
-        val updated = reminder.microSteps + MicroStep(id = UUID.randomUUID().toString(), text = cleaned)
-        repo.updateMicroSteps(reminderId, updated)
+        repo.update(reminderId) { current ->
+            current.copy(
+                microSteps = current.microSteps + MicroStep(id = UUID.randomUUID().toString(), text = cleaned)
+            )
+        }
     }
 
     fun toggleStep(reminderId: String, stepId: String) {
-        val reminder = repo.getById(reminderId) ?: return
-        val updated = reminder.microSteps.map {
-            if (it.id == stepId) it.copy(done = !it.done) else it
+        repo.update(reminderId) { current ->
+            current.copy(
+                microSteps = current.microSteps.map {
+                    if (it.id == stepId) it.copy(done = !it.done) else it
+                }
+            )
         }
-        repo.updateMicroSteps(reminderId, updated)
     }
 
     fun deleteStep(reminderId: String, stepId: String) {
-        val reminder = repo.getById(reminderId) ?: return
-        repo.updateMicroSteps(reminderId, reminder.microSteps.filterNot { it.id == stepId })
+        repo.update(reminderId) { current ->
+            current.copy(microSteps = current.microSteps.filterNot { it.id == stepId })
+        }
     }
 
     fun updateProofType(reminderId: String, proofType: ProofType) {
-        val reminder = repo.getById(reminderId) ?: return
-        repo.upsert(reminder.copy(proofType = proofType))
+        if (proofType != ProofType.NFC && _pairingReminderId.value == reminderId) {
+            _pairingReminderId.value = null
+        }
+        repo.update(reminderId) { current ->
+            current.copy(proofType = proofType)
+        }
+    }
+
+    fun unpairNfcTag(reminderId: String) {
+        if (_pairingReminderId.value == reminderId) {
+            _pairingReminderId.value = null
+        }
+        repo.update(reminderId) { current ->
+            current.copy(nfcTagId = null)
+        }
+        _statusMessage.value = "Unpaired NFC tag — any tag will work now"
     }
 
     fun updateUrgency(reminderId: String, urgency: UrgencyLevel) {
-        val reminder = repo.getById(reminderId) ?: return
-        repo.upsert(reminder.copy(urgency = urgency))
+        var previousUrgency: UrgencyLevel? = null
+        val updated = repo.update(reminderId) { current ->
+            previousUrgency = current.urgency
+            when {
+                current.urgency == urgency -> current
+                urgency == UrgencyLevel.CALM -> current.copy(
+                    urgency = UrgencyLevel.CALM,
+                    escalationStage = 0,
+                    followUpCount = 0
+                )
+                else -> current.copy(
+                    urgency = UrgencyLevel.URGENT,
+                    followUpCount = 0
+                )
+            }
+        } ?: return
+
+        if (previousUrgency == urgency) return
+
+        if (urgency == UrgencyLevel.CALM) {
+            AlarmScheduler.cancelFollowUp(getApplication(), reminderId)
+        } else if (!updated.isCompleted) {
+            AlarmScheduler.cancelFollowUp(getApplication(), reminderId)
+            if (updated.triggerAtMillis > System.currentTimeMillis()) {
+                AlarmScheduler.schedule(getApplication(), updated)
+            } else if (updated.escalationEnabled) {
+                AlarmScheduler.scheduleFollowUp(getApplication(), updated, 5L)
+            }
+        }
     }
 
     fun toggleEscalation(reminderId: String) {
-        val reminder = repo.getById(reminderId) ?: return
-        repo.upsert(reminder.copy(escalationEnabled = !reminder.escalationEnabled))
+        val updated = repo.update(reminderId) { current ->
+            val nextEnabled = !current.escalationEnabled
+            current.copy(
+                escalationEnabled = nextEnabled,
+                escalationStage = if (!nextEnabled) 0 else current.escalationStage,
+                followUpCount = if (!nextEnabled) 0 else current.followUpCount
+            )
+        } ?: return
+
+        if (!updated.escalationEnabled) {
+            AlarmScheduler.cancelFollowUp(getApplication(), reminderId)
+        }
     }
 
     fun startNfcPairing(reminderId: String) {
@@ -277,10 +360,28 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         _overrides.value.repeatRule ?: _parsedPreview.value?.repeatRule ?: RepeatRule.NONE
 
     private fun applyOverrides(base: ParsedReminder, overrides: DraftOverrides): ParsedReminder {
+        val effectiveRepeat = overrides.repeatRule ?: base.repeatRule
+        var adjustedTrigger = base.triggerAtMillis
+
+        if (effectiveRepeat == RepeatRule.WEEKDAYS) {
+            val zone = ZoneId.systemDefault()
+            var dt = Instant.ofEpochMilli(adjustedTrigger).atZone(zone)
+            while (dt.dayOfWeek == DayOfWeek.SATURDAY || dt.dayOfWeek == DayOfWeek.SUNDAY) {
+                dt = dt.plusDays(1)
+            }
+            adjustedTrigger = dt.toInstant().toEpochMilli()
+        } else if (overrides.repeatRule == RepeatRule.HOURLY_2 && base.repeatRule != RepeatRule.HOURLY_2) {
+            val now = System.currentTimeMillis()
+            if (adjustedTrigger <= now) {
+                adjustedTrigger = now + 2 * 60 * 60_000L
+            }
+        }
+
         return base.copy(
+            triggerAtMillis = adjustedTrigger,
             urgency = overrides.urgency ?: base.urgency,
             proofType = overrides.proofType ?: base.proofType,
-            repeatRule = overrides.repeatRule ?: base.repeatRule,
+            repeatRule = effectiveRepeat,
             requiredSteps = overrides.requiredSteps ?: base.requiredSteps
         )
     }
