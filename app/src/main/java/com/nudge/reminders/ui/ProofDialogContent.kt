@@ -12,8 +12,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -197,6 +201,75 @@ fun ProofChallengeCard(
 }
 
 @Composable
+fun SavedProofPhotoPreview(
+    photoFilePath: String,
+    contentDescription: String = "Saved proof photo",
+    modifier: Modifier = Modifier
+) {
+    val photoState by produceState<PhotoLoadState>(
+        initialValue = if (photoFilePath.isBlank()) PhotoLoadState.Failed else PhotoLoadState.Loading,
+        key1 = photoFilePath
+    ) {
+        if (photoFilePath.isBlank()) {
+            value = PhotoLoadState.Failed
+        } else {
+            value = PhotoLoadState.Loading
+            val decoded = withContext(Dispatchers.IO) {
+                decodeSampledRotatedBitmap(photoFilePath, maxDimPx = 1024)
+            }
+            value = if (decoded != null) {
+                PhotoLoadState.Ready(decoded)
+            } else {
+                PhotoLoadState.Failed
+            }
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .defaultMinSize(minWidth = 120.dp, minHeight = 140.dp)
+            .heightIn(max = 280.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+    ) {
+        when (val state = photoState) {
+            is PhotoLoadState.Loading -> {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            }
+            is PhotoLoadState.Ready -> {
+                Image(
+                    bitmap = state.bitmap.asImageBitmap(),
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            is PhotoLoadState.Failed, is PhotoLoadState.None -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BrokenImage,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Text(
+                        text = "Photo unavailable",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PhotoProofSection(
     photoFilePath: String?,
     onTakePhotoClick: () -> Unit,
@@ -211,7 +284,7 @@ private fun PhotoProofSection(
         } else {
             value = PhotoLoadState.Loading
             val decoded = withContext(Dispatchers.IO) {
-                decodeSampledOrientedBitmap(photoFilePath, maxDimPx = 1024)
+                decodeSampledRotatedBitmap(photoFilePath, maxDimPx = 1024)
             }
             value = if (decoded != null) {
                 PhotoLoadState.Ready(decoded)
@@ -312,7 +385,7 @@ private fun PhotoProofSection(
     }
 }
 
-private fun decodeSampledOrientedBitmap(path: String, maxDimPx: Int): Bitmap? {
+private fun decodeSampledRotatedBitmap(path: String, maxDimPx: Int): Bitmap? {
     val file = File(path)
     if (!file.exists() || file.length() <= 0L) return null
 

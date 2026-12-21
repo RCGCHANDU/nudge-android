@@ -2,7 +2,9 @@ package com.nudge.reminders.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.nudge.reminders.alarm.AlarmScheduler
+import com.nudge.reminders.data.ProofPhotoStore
 import com.nudge.reminders.data.ReminderRepository
 import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.domain.EscalationEngine
@@ -15,9 +17,13 @@ import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
+import com.nudge.reminders.widget.NudgeWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -43,7 +49,8 @@ sealed interface UndoAction {
     data class UndoComplete(
         val completedId: String,
         val spawnedNextId: String?,
-        val previousSnapshot: Reminder
+        val previousSnapshot: Reminder,
+        val savedProofPhotoPath: String? = null
     ) : UndoAction
     data class RestoreCleared(val items: List<Reminder>) : UndoAction
 }
@@ -73,6 +80,12 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _inputText = MutableStateFlow("")
     val inputText: StateFlow<String> = _inputText.asStateFlow()
+
+    private val _pendingSharedNote = MutableStateFlow("")
+    val pendingSharedNote: StateFlow<String> = _pendingSharedNote.asStateFlow()
+
+    private val _photoHistoryRevision = MutableStateFlow(0)
+    val photoHistoryRevision: StateFlow<Int> = _photoHistoryRevision.asStateFlow()
 
     private val _parsedPreview = MutableStateFlow<ParsedReminder?>(null)
     val parsedPreview: StateFlow<ParsedReminder?> = _parsedPreview.asStateFlow()
@@ -118,11 +131,93 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         settingsRepo.update(transform)
     }
 
+    fun completeOnboarding() {
+        settingsRepo.update { current ->
+            if (current.hasCompletedOnboarding) current else current.copy(hasCompletedOnboarding = true)
+        }
+    }
+
+    fun resetOnboarding() {
+        settingsRepo.update { current ->
+            if (!current.hasCompletedOnboarding) current else current.copy(hasCompletedOnboarding = false)
+        }
+    }
+
+    fun proofPhotoHistoryStats(): Pair<Int, Long> = ProofPhotoStore.historyStats(getApplication())
+
+    fun clearProofPhotoHistory() {
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                ProofPhotoStore.clearAll(getApplication())
+            }
+            repo.clearAllProofPhotoRefs()
+            _photoHistoryRevision.value += 1
+            refreshWidgets()
+            emitStatus(
+                if (deleted > 0) {
+                    "Cleared $deleted private proof ${if (deleted == 1) "photo" else "photos"}"
+                } else {
+                    "Proof photo history cleared"
+                }
+            )
+        }
+    }
+
+    fun clearPendingSharedNote() {
+        _pendingSharedNote.value = ""
+    }
+
+    fun prefillSharedText(subject: String?, text: String) {
+        val cleanSubject = subject
+            ?.trim()
+            ?.replace(Regex("\\s+"), " ")
+            ?.takeIf { it.isNotBlank() }
+        val cleanText = text.trim()
+        if (cleanSubject == null && cleanText.isEmpty()) return
+
+        val lines = cleanText.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val (conciseInput, sharedNote) = when {
+            cleanSubject != null && cleanText.isNotEmpty() && !cleanText.equals(cleanSubject, ignoreCase = true) -> {
+                val remainder = if (lines.firstOrNull()?.equals(cleanSubject, ignoreCase = true) == true) {
+                    lines.drop(1).joinToString("\n")
+                } else {
+                    cleanText
+                }
+                cleanSubject.take(MAX_SHARED_INPUT_LENGTH) to remainder.take(MAX_SHARED_NOTE_LENGTH)
+            }
+            cleanText.isNotEmpty() -> {
+                if (lines.size <= 1 && cleanText.length <= MAX_SHARED_INPUT_LENGTH) {
+                    cleanText to ""
+                } else {
+                    val firstLine = lines.firstOrNull().orEmpty()
+                    if (firstLine.length <= MAX_SHARED_INPUT_LENGTH) {
+                        val remaining = lines.drop(1).joinToString("\n")
+                        firstLine to remaining.take(MAX_SHARED_NOTE_LENGTH)
+                    } else {
+                        truncateConciseTitle(firstLine, MAX_SHARED_INPUT_LENGTH) to
+                            cleanText.take(MAX_SHARED_NOTE_LENGTH)
+                    }
+                }
+            }
+            else -> {
+                (cleanSubject ?: "").take(MAX_SHARED_INPUT_LENGTH) to ""
+            }
+        }
+
+        _overrides.value = DraftOverrides()
+        onInputChanged(conciseInput)
+        _pendingSharedNote.value = sharedNote
+    }
+
     fun onInputChanged(text: String) {
         _inputText.value = text
         if (text.isBlank()) {
             _overrides.value = DraftOverrides()
             _parsedPreview.value = null
+            _pendingSharedNote.value = ""
         } else {
             _parsedPreview.value = applyOverrides(NaturalLanguageParser.parse(text), _overrides.value)
         }
@@ -210,7 +305,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         val reminder = Reminder(
             id = UUID.randomUUID().toString(),
             title = parsed.title.ifBlank { raw },
-            note = "",
+            note = _pendingSharedNote.value.trim(),
             triggerAtMillis = parsed.triggerAtMillis,
             urgency = parsed.urgency,
             proofType = parsed.proofType,
@@ -223,8 +318,10 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         )
         repo.upsert(reminder)
         AlarmScheduler.schedule(getApplication(), reminder)
+        refreshWidgets()
 
         _inputText.value = ""
+        _pendingSharedNote.value = ""
         _parsedPreview.value = null
         _overrides.value = DraftOverrides()
         emitStatus("Scheduled \"${reminder.title}\"")
@@ -232,6 +329,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun fillExample(example: String) {
         _overrides.value = DraftOverrides()
+        _pendingSharedNote.value = ""
         onInputChanged(example)
     }
 
@@ -259,6 +357,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         if (reminder.isCompleted) {
             val reopened = repo.reopen(reminder.id) ?: return
             AlarmScheduler.schedule(getApplication(), reopened)
+            refreshWidgets()
             emitStatus("Reopened \"${reopened.title}\"")
             return
         }
@@ -273,7 +372,11 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         _proofReminderId.value = null
     }
 
-    fun completeReminder(reminderId: String, proofNote: String?) {
+    fun completeReminder(
+        reminderId: String,
+        proofNote: String?,
+        proofPhotoPath: String? = null
+    ) {
         val existing = repo.getById(reminderId)
         if (existing == null || existing.isCompleted) {
             if (_proofReminderId.value == reminderId) {
@@ -281,17 +384,22 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val nextOccurrence = repo.markCompleted(reminderId, proofNote)
+        val nextOccurrence = repo.markCompleted(reminderId, proofNote, proofPhotoPath)
         AlarmScheduler.cancel(getApplication(), reminderId)
         if (nextOccurrence != null) {
             AlarmScheduler.schedule(getApplication(), nextOccurrence)
         }
+        if (!proofPhotoPath.isNullOrBlank()) {
+            _photoHistoryRevision.value += 1
+        }
+        refreshWidgets()
         emitStatus(
             message = if (nextOccurrence != null) "Done — next one scheduled" else "Done",
             undoAction = UndoAction.UndoComplete(
                 completedId = reminderId,
                 spawnedNextId = nextOccurrence?.id,
-                previousSnapshot = existing
+                previousSnapshot = existing,
+                savedProofPhotoPath = proofPhotoPath
             )
         )
         if (_proofReminderId.value == reminderId) {
@@ -307,6 +415,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         if (updated != null) {
             AlarmScheduler.cancel(getApplication(), reminderId)
             AlarmScheduler.schedule(getApplication(), updated)
+            refreshWidgets()
             val durationText = if (minutes == 60L) "1h" else "${minutes}m"
             emitStatus(
                 if (updated.snoozeCount >= 2 && updated.microSteps.isEmpty()) {
@@ -327,6 +436,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         if (updated != null) {
             AlarmScheduler.cancel(getApplication(), reminderId)
             AlarmScheduler.schedule(getApplication(), updated)
+            refreshWidgets()
             emitStatus(
                 if (updated.snoozeCount >= 2 && updated.microSteps.isEmpty()) {
                     "Snoozed until tomorrow 9:00 AM — tap to break into tiny steps"
@@ -344,6 +454,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = repo.getById(reminderId)
         AlarmScheduler.cancel(getApplication(), reminderId)
         repo.delete(reminderId)
+        refreshWidgets()
         if (_proofReminderId.value == reminderId) {
             _proofReminderId.value = null
         }
@@ -360,6 +471,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     fun clearDone() {
         val cleared = repo.clearCompleted()
         if (cleared.isEmpty()) return
+        refreshWidgets()
         val clearedIds = cleared.map { it.id }.toSet()
         if (_detailReminderId.value in clearedIds) {
             closeDetail()
@@ -379,6 +491,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                 if (!action.reminder.isCompleted && action.reminder.triggerAtMillis > now) {
                     AlarmScheduler.schedule(getApplication(), action.reminder)
                 }
+                refreshWidgets()
                 emitStatus("Restored \"${action.reminder.title}\"")
             }
             is UndoAction.UndoComplete -> {
@@ -390,6 +503,15 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                 if (!action.previousSnapshot.isCompleted && action.previousSnapshot.triggerAtMillis > now) {
                     AlarmScheduler.schedule(getApplication(), action.previousSnapshot)
                 }
+                if (!action.savedProofPhotoPath.isNullOrBlank()) {
+                    viewModelScope.launch {
+                        withContext(Dispatchers.IO) {
+                            ProofPhotoStore.deletePhoto(action.savedProofPhotoPath)
+                        }
+                        _photoHistoryRevision.value += 1
+                    }
+                }
+                refreshWidgets()
                 emitStatus("Restored \"${action.previousSnapshot.title}\"")
             }
             is UndoAction.RestoreCleared -> {
@@ -397,6 +519,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                 action.items
                     .filter { !it.isCompleted && it.triggerAtMillis > now }
                     .forEach { AlarmScheduler.schedule(getApplication(), it) }
+                refreshWidgets()
                 val count = action.items.size
                 emitStatus("Restored $count ${if (count == 1) "reminder" else "reminders"}")
             }
@@ -406,8 +529,11 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTitle(reminderId: String, newTitle: String) {
         val cleaned = newTitle.trim()
         if (cleaned.isEmpty()) return
-        repo.update(reminderId) { current ->
+        val updated = repo.update(reminderId) { current ->
             if (current.title == cleaned) current else current.copy(title = cleaned)
+        }
+        if (updated != null) {
+            refreshWidgets()
         }
     }
 
@@ -435,11 +561,12 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             AlarmScheduler.cancel(getApplication(), reminderId)
             AlarmScheduler.schedule(getApplication(), updated)
         }
+        refreshWidgets()
         emitStatus("Time updated")
     }
 
     fun updateRepeatRule(reminderId: String, repeatRule: RepeatRule) {
-        repo.update(reminderId) { current ->
+        val updated = repo.update(reminderId) { current ->
             val nextCustomDays = if (repeatRule == RepeatRule.CUSTOM_DAYS) {
                 current.customDays.filter { it in 1..7 }.toSet().ifEmpty {
                     val dow = Instant.ofEpochMilli(current.triggerAtMillis)
@@ -453,11 +580,14 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             }
             current.copy(repeatRule = repeatRule, customDays = nextCustomDays)
         }
+        if (updated != null) {
+            refreshWidgets()
+        }
     }
 
     fun toggleCustomDay(reminderId: String, isoDay: Int) {
         if (isoDay !in 1..7) return
-        repo.update(reminderId) { current ->
+        val updated = repo.update(reminderId) { current ->
             val validCurrent = current.customDays.filter { it in 1..7 }.toSet()
             val nextDays = if (isoDay in validCurrent) {
                 if (validCurrent.size > 1) validCurrent - isoDay else validCurrent
@@ -465,6 +595,9 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                 validCurrent + isoDay
             }
             current.copy(repeatRule = RepeatRule.CUSTOM_DAYS, customDays = nextDays)
+        }
+        if (updated != null) {
+            refreshWidgets()
         }
     }
 
@@ -560,6 +693,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                 AlarmScheduler.scheduleFollowUp(getApplication(), updated, 5L)
             }
         }
+        refreshWidgets()
     }
 
     fun toggleEscalation(reminderId: String) {
@@ -603,11 +737,25 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         val count = repo.importJson(rawJson)
         if (count > 0) {
             AlarmScheduler.rescheduleAll(getApplication())
+            refreshWidgets()
             emitStatus("Imported $count ${if (count == 1) "reminder" else "reminders"}")
         } else {
             emitStatus("Couldn't read that backup file")
         }
         return count
+    }
+
+    private fun refreshWidgets() {
+        NudgeWidgetProvider.requestUpdate(getApplication())
+    }
+
+    private fun truncateConciseTitle(text: String, maxChars: Int): String {
+        val normalized = text.replace(Regex("\\s+"), " ").trim()
+        if (normalized.length <= maxChars) return normalized
+        val slice = normalized.take(maxChars - 1)
+        val lastSpace = slice.lastIndexOf(' ')
+        val cut = if (lastSpace >= maxChars / 2) slice.substring(0, lastSpace) else slice
+        return "${cut.trimEnd()}…"
     }
 
     fun showMessage(message: String) {
@@ -701,6 +849,8 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val MAX_SHARED_INPUT_LENGTH = 100
+        private const val MAX_SHARED_NOTE_LENGTH = 1000
         internal val DRAFT_STEP_PRESETS = listOf(10, 15, 25, 50)
         internal val ORDERED_REPEAT_RULES = listOf(
             RepeatRule.NONE,

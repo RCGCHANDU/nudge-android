@@ -119,7 +119,11 @@ class SettingsRepository private constructor(context: Context) {
                     quietEndMinute = o.optInt("quietEndMinute", defaults.quietEndMinute),
                     defaultSnoozeMinutes = o.optInt("defaultSnoozeMinutes", defaults.defaultSnoozeMinutes),
                     calmFollowUpMinutes = o.optInt("calmFollowUpMinutes", defaults.calmFollowUpMinutes),
-                    alarmSoundMode = mode
+                    alarmSoundMode = mode,
+                    hasCompletedOnboarding = o.optBoolean(
+                        "hasCompletedOnboarding",
+                        defaults.hasCompletedOnboarding
+                    )
                 )
             )
         } catch (_: Exception) {
@@ -136,6 +140,7 @@ class SettingsRepository private constructor(context: Context) {
         put("defaultSnoozeMinutes", s.defaultSnoozeMinutes)
         put("calmFollowUpMinutes", s.calmFollowUpMinutes)
         put("alarmSoundMode", s.alarmSoundMode.name)
+        put("hasCompletedOnboarding", s.hasCompletedOnboarding)
     }
 
     private fun saveToDisk(settings: NudgeSettings) {

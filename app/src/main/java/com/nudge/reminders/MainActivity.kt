@@ -33,12 +33,15 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.nudge.reminders.alarm.AlarmScheduler
 import com.nudge.reminders.alarm.NotificationChannels
+import com.nudge.reminders.data.ProofPhotoStore
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.proof.NfcHelper
 import com.nudge.reminders.proof.StepTracker
 import com.nudge.reminders.ui.HomeScreen
 import com.nudge.reminders.ui.NudgeViewModel
+import com.nudge.reminders.ui.OnboardingScreen
+import com.nudge.reminders.ui.ReminderTab
 import com.nudge.reminders.ui.SettingsScreen
 import com.nudge.reminders.ui.theme.NudgeTheme
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +73,10 @@ class MainActivity : ComponentActivity() {
     private var activeStepReminderId: String? = null
     private var resumeTick by mutableIntStateOf(0)
     private var showSettings by mutableStateOf(false)
+    private var replayingOnboarding by mutableStateOf(false)
+    private var focusQuickCaptureTick by mutableIntStateOf(0)
+    private var pendingVoiceCaptureLaunch by mutableStateOf(false)
+    private var savingProofPhoto by mutableStateOf(false)
 
     private lateinit var stepTracker: StepTracker
 
@@ -228,9 +235,12 @@ class MainActivity : ComponentActivity() {
             activeStepReminderId = savedInstanceState.getString(KEY_ACTIVE_STEP_REMINDER_ID)
             nfcMismatchMessage = savedInstanceState.getString(KEY_NFC_MISMATCH_MESSAGE)
             showSettings = savedInstanceState.getBoolean(KEY_SHOW_SETTINGS, false)
+            replayingOnboarding = savedInstanceState.getBoolean(KEY_REPLAYING_ONBOARDING, false)
             viewModel.restoreProofReminder(savedInstanceState.getString(KEY_PROOF_REMINDER_ID))
         } else {
-            pruneStaleProofFiles()
+            lifecycleScope.launch(Dispatchers.IO) {
+                pruneStaleProofFiles()
+            }
         }
 
         stepTracker = StepTracker(this) { count, fallback ->
@@ -248,19 +258,43 @@ class MainActivity : ComponentActivity() {
 
         refreshPermissionStates()
         refreshNfcStates()
-        handleDeepLinkIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             NudgeTheme {
                 val reminders by viewModel.reminders.collectAsState()
                 val settings by viewModel.settings.collectAsState()
                 val statusNotice by viewModel.statusNotice.collectAsState()
+                val photoHistoryRevision by viewModel.photoHistoryRevision.collectAsState()
                 val proofReminderId by viewModel.proofReminderId.collectAsState()
                 val pairingReminderId by viewModel.pairingReminderId.collectAsState()
                 val proofReminder = proofReminderId?.let { id -> reminders.firstOrNull { it.id == id } }
 
+                LaunchedEffect(settings.hasCompletedOnboarding, reminders.isEmpty(), replayingOnboarding) {
+                    if (!settings.hasCompletedOnboarding && reminders.isNotEmpty() && !replayingOnboarding) {
+                        viewModel.completeOnboarding()
+                    }
+                }
+
+                val showOnboarding = replayingOnboarding ||
+                    (!settings.hasCompletedOnboarding && reminders.isEmpty())
+
                 BackHandler(enabled = showSettings) {
                     showSettings = false
+                }
+
+                BackHandler(enabled = !showSettings && replayingOnboarding) {
+                    replayingOnboarding = false
+                    viewModel.completeOnboarding()
+                }
+
+                LaunchedEffect(pendingVoiceCaptureLaunch, showSettings, showOnboarding) {
+                    if (pendingVoiceCaptureLaunch && !showSettings && !showOnboarding) {
+                        pendingVoiceCaptureLaunch = false
+                        launchVoiceInput()
+                    }
                 }
 
                 LaunchedEffect(proofReminderId, proofReminder?.isCompleted) {
@@ -282,7 +316,7 @@ class MainActivity : ComponentActivity() {
                         stepTracker.stop()
                         stepCount = 0
                         activeStepReminderId = null
-                        if (proofReminder?.proofType != ProofType.PHOTO) {
+                        if (proofReminder?.proofType != ProofType.PHOTO && !savingProofPhoto) {
                             clearCapturedPhoto(deleteFile = true)
                         }
                     }
@@ -291,18 +325,40 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(showSettings, pairingReminderId, proofReminder?.id, proofReminder?.proofType, proofReminder?.isCompleted, nfcEnabled) {
+                LaunchedEffect(showOnboarding, showSettings, pairingReminderId, proofReminder?.id, proofReminder?.proofType, proofReminder?.isCompleted, nfcEnabled) {
                     updateNfcForegroundDispatch()
                 }
 
-                if (showSettings) {
+                if (showOnboarding) {
+                    OnboardingScreen(
+                        notificationsAllowed = notificationsAllowed,
+                        exactAlarmsAllowed = exactAlarmsAllowed,
+                        fullScreenIntentAllowed = fullScreenIntentAllowed,
+                        onRequestNotifications = ::requestNotificationsPermission,
+                        onOpenExactAlarmSettings = ::openExactAlarmSettings,
+                        onOpenFullScreenIntentSettings = ::openFullScreenIntentSettings,
+                        onGetStarted = {
+                            replayingOnboarding = false
+                            viewModel.completeOnboarding()
+                        }
+                    )
+                } else if (showSettings) {
                     SettingsScreen(
                         settings = settings,
+                        reminders = reminders,
                         statusNotice = statusNotice,
+                        photoHistoryRevision = photoHistoryRevision,
+                        onLoadPhotoHistoryStats = viewModel::proofPhotoHistoryStats,
+                        onClearPhotoHistory = viewModel::clearProofPhotoHistory,
                         onClearStatusNotice = viewModel::clearStatusNotice,
                         onUpdateSettings = viewModel::updateSettings,
                         onExportBackup = ::launchExportBackup,
                         onImportBackup = ::launchImportBackup,
+                        onReplayOnboarding = {
+                            showSettings = false
+                            replayingOnboarding = true
+                            viewModel.resetOnboarding()
+                        },
                         onBack = { showSettings = false }
                     )
                 } else {
@@ -318,6 +374,7 @@ class MainActivity : ComponentActivity() {
                         stepCount = stepCount,
                         usingStepFallback = usingStepFallback,
                         resumeTick = resumeTick,
+                        focusQuickCaptureTick = focusQuickCaptureTick,
                         onOpenSettings = {
                             viewModel.clearCurrentStatusNotice()
                             showSettings = true
@@ -336,12 +393,40 @@ class MainActivity : ComponentActivity() {
                         },
                         onTakeProofPhoto = ::requestCameraAndLaunch,
                         onConfirmProofPhoto = { reminder ->
-                            clearCapturedPhoto(deleteFile = true)
-                            nfcMismatchMessage = null
-                            viewModel.completeReminder(reminder.id, proofNote = "Photo proof verified")
+                            if (!savingProofPhoto) {
+                                val sourcePath = capturedPhotoFilePath
+                                if (sourcePath.isNullOrBlank()) {
+                                    nfcMismatchMessage = null
+                                    viewModel.completeReminder(
+                                        reminderId = reminder.id,
+                                        proofNote = "Photo proof verified",
+                                        proofPhotoPath = null
+                                    )
+                                } else {
+                                    savingProofPhoto = true
+                                    nfcMismatchMessage = null
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val savedPath = ProofPhotoStore.saveVerifiedPhoto(
+                                            applicationContext,
+                                            reminder.id,
+                                            sourcePath
+                                        )
+                                        deleteProofFile(sourcePath)
+                                        withContext(Dispatchers.Main) {
+                                            savingProofPhoto = false
+                                            clearCapturedPhoto(deleteFile = false)
+                                            viewModel.completeReminder(
+                                                reminderId = reminder.id,
+                                                proofNote = "Photo proof verified",
+                                                proofPhotoPath = savedPath
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         },
                         onOverrideProof = { reminder, reason ->
-                            clearCapturedPhoto(deleteFile = true)
+                            clearCapturedPhoto(deleteFile = !savingProofPhoto)
                             nfcMismatchMessage = null
                             viewModel.completeReminder(reminder.id, proofNote = "Override: $reason")
                         },
@@ -362,6 +447,7 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_PROOF_REMINDER_ID, viewModel.proofReminderId.value)
         outState.putString(KEY_NFC_MISMATCH_MESSAGE, nfcMismatchMessage)
         outState.putBoolean(KEY_SHOW_SETTINGS, showSettings)
+        outState.putBoolean(KEY_REPLAYING_ONBOARDING, replayingOnboarding)
     }
 
     override fun onStart() {
@@ -418,7 +504,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         stepTracker.stop()
         if (isFinishing) {
-            clearCapturedPhoto(deleteFile = true)
+            clearCapturedPhoto(deleteFile = !savingProofPhoto)
             pendingPhotoFilePath?.let { deleteProofFile(it) }
             pendingPhotoFilePath = null
         }
@@ -449,24 +535,75 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        handleDeepLinkIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     private fun closeHomeProofDialog() {
         stepTracker.stop()
         stepCount = 0
         activeStepReminderId = null
-        clearCapturedPhoto(deleteFile = true)
+        clearCapturedPhoto(deleteFile = !savingProofPhoto)
         nfcMismatchMessage = null
         viewModel.closeProofDialog()
         updateNfcForegroundDispatch()
     }
 
-    private fun handleDeepLinkIntent(intent: Intent?) {
-        val breakdownId = intent?.getStringExtra(EXTRA_OPEN_BREAKDOWN_ID)
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        // Share-to-Nudge (text/plain)
+        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+            val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            intent.action = null
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            intent.removeExtra(Intent.EXTRA_SUBJECT)
+            if (sharedText.isNotBlank() || !sharedSubject.isNullOrBlank()) {
+                showSettings = false
+                replayingOnboarding = false
+                viewModel.completeOnboarding()
+                viewModel.closeDetail()
+                viewModel.closeSearch()
+                viewModel.selectTab(ReminderTab.TODAY)
+                viewModel.prefillSharedText(sharedSubject, sharedText)
+                focusQuickCaptureTick += 1
+            }
+            return
+        }
+
+        // Quick Settings Voice Tile / Widget Voice launch
+        if (intent.getBooleanExtra(EXTRA_START_VOICE_CAPTURE, false)) {
+            intent.removeExtra(EXTRA_START_VOICE_CAPTURE)
+            showSettings = false
+            replayingOnboarding = false
+            viewModel.completeOnboarding()
+            viewModel.closeDetail()
+            viewModel.closeSearch()
+            viewModel.selectTab(ReminderTab.TODAY)
+            pendingVoiceCaptureLaunch = true
+            return
+        }
+
+        // Widget Quick Add launch
+        if (intent.getBooleanExtra(EXTRA_FOCUS_QUICK_CAPTURE, false)) {
+            intent.removeExtra(EXTRA_FOCUS_QUICK_CAPTURE)
+            showSettings = false
+            replayingOnboarding = false
+            viewModel.completeOnboarding()
+            viewModel.closeDetail()
+            viewModel.closeSearch()
+            viewModel.selectTab(ReminderTab.TODAY)
+            focusQuickCaptureTick += 1
+            return
+        }
+
+        // Deep-link into a specific reminder detail sheet
+        val breakdownId = intent.getStringExtra(EXTRA_OPEN_BREAKDOWN_ID)
         if (!breakdownId.isNullOrBlank()) {
             intent.removeExtra(EXTRA_OPEN_BREAKDOWN_ID)
             showSettings = false
+            replayingOnboarding = false
+            viewModel.completeOnboarding()
             viewModel.openDetail(breakdownId)
         }
     }
@@ -495,8 +632,13 @@ class MainActivity : ComponentActivity() {
         nfcEnabled = NfcHelper.isEnabled(this)
     }
 
+    private fun isShowingOnboarding(): Boolean {
+        return replayingOnboarding ||
+            (!viewModel.settings.value.hasCompletedOnboarding && viewModel.reminders.value.isEmpty())
+    }
+
     private fun shouldListenForNfc(): Boolean {
-        if (showSettings) return false
+        if (showSettings || isShowingOnboarding()) return false
         if (!nfcSupported || !nfcEnabled) return false
         if (viewModel.pairingReminderId.value != null) return true
         val activeProofId = viewModel.proofReminderId.value ?: return false
@@ -696,7 +838,9 @@ class MainActivity : ComponentActivity() {
         if (path.isNullOrBlank()) return
         runCatching {
             val file = File(path)
-            if (file.exists()) {
+            val proofsDir = File(cacheDir, "proofs").canonicalPath
+            val prefix = if (proofsDir.endsWith(File.separator)) proofsDir else proofsDir + File.separator
+            if (file.canonicalPath.startsWith(prefix) && file.isFile) {
                 file.delete()
             }
         }
@@ -716,6 +860,8 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_BREAKDOWN_ID = "extra_open_breakdown_id"
+        const val EXTRA_START_VOICE_CAPTURE = "extra_start_voice_capture"
+        const val EXTRA_FOCUS_QUICK_CAPTURE = "extra_focus_quick_capture"
 
         private const val DEFAULT_BACKUP_FILENAME = "nudge-backup.json"
         private const val MAX_BACKUP_BYTES = 10 * 1024 * 1024
@@ -732,6 +878,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PROOF_REMINDER_ID = "state_proof_reminder_id"
         private const val KEY_NFC_MISMATCH_MESSAGE = "state_nfc_mismatch_message"
         private const val KEY_SHOW_SETTINGS = "state_show_settings"
+        private const val KEY_REPLAYING_ONBOARDING = "state_replaying_onboarding"
 
         private const val STALE_PROOF_MAX_AGE_MS = 60 * 60_000L
     }

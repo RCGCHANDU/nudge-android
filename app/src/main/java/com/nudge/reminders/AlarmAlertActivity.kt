@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,6 +49,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Snooze
@@ -73,8 +75,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
 import com.nudge.reminders.alarm.AlarmScheduler
 import com.nudge.reminders.alarm.NotificationChannels
+import com.nudge.reminders.data.ProofPhotoStore
 import com.nudge.reminders.data.ReminderRepository
 import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.domain.EscalationEngine
@@ -87,6 +91,10 @@ import com.nudge.reminders.proof.StepTracker
 import com.nudge.reminders.ui.MicroStepsBlock
 import com.nudge.reminders.ui.ProofChallengeCard
 import com.nudge.reminders.ui.theme.NudgeTheme
+import com.nudge.reminders.widget.NudgeWidgetProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class AlarmAlertActivity : ComponentActivity() {
@@ -114,6 +122,7 @@ class AlarmAlertActivity : ComponentActivity() {
     private var awaitingActivityRecognitionResult = false
     private var isActivityResumed = false
     private var hasFinishedAction = false
+    private var isSavingPhotoProof = false
     private var nfcReceiverRegistered = false
 
     private var mediaPlayer: MediaPlayer? = null
@@ -164,11 +173,11 @@ class AlarmAlertActivity : ComponentActivity() {
         if (saved && pending != null) {
             val previous = capturedPhotoPath
             if (previous != null && previous != pending) {
-                deleteFileQuietly(previous)
+                deleteTempProofFile(previous)
             }
             capturedPhotoPath = pending
         } else if (pending != null) {
-            deleteFileQuietly(pending)
+            deleteTempProofFile(pending)
         }
     }
 
@@ -366,6 +375,30 @@ class AlarmAlertActivity : ComponentActivity() {
                                 )
                             }
                         }
+                        if (reminder.streakCount > 0) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.LocalFireDepartment,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "${reminder.streakCount} in a row",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
                         if (reminder.snoozeCount > 0) {
                             Text(
                                 text = "Snoozed ${reminder.snoozeCount}× — starting small helps",
@@ -403,7 +436,7 @@ class AlarmAlertActivity : ComponentActivity() {
                                 nfcMismatchMessage = nfcMismatchMessage,
                                 onTakePhotoClick = ::requestCameraAndLaunch,
                                 onConfirmPhotoClick = {
-                                    completeAndFinish(reminder.id, "Photo proof verified")
+                                    confirmPhotoProofAndFinish(reminder.id)
                                 },
                                 onOverrideDismiss = { reason ->
                                     completeAndFinish(reminder.id, "Override: $reason")
@@ -509,7 +542,7 @@ class AlarmAlertActivity : ComponentActivity() {
         nfcEnabled = NfcHelper.isEnabled(this)
         updateNfcForegroundDispatch()
 
-        if (shouldRing && !isMuted && !isAutoSilenced && !isFinishing) {
+        if (shouldRing && !isMuted && !isAutoSilenced && !isFinishing && !isSavingPhotoProof) {
             startRampingAlarm()
         }
     }
@@ -587,6 +620,7 @@ class AlarmAlertActivity : ComponentActivity() {
         isMuted = false
         isAutoSilenced = false
         hasFinishedAction = false
+        isSavingPhotoProof = false
         hasRequestedActivityRecognition = false
         awaitingActivityRecognitionResult = false
         baseStepCount = 0
@@ -840,17 +874,17 @@ class AlarmAlertActivity : ComponentActivity() {
         val reminder = reminderState ?: return
         val proofsDir = File(cacheDir, "proofs").apply { mkdirs() }
         val photoFile = File(proofsDir, "alert_proof_${reminder.id}_${System.currentTimeMillis()}.jpg")
-        deleteFileQuietly(pendingPhotoPath)
+        deleteTempProofFile(pendingPhotoPath)
         pendingPhotoPath = photoFile.absolutePath
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
             takePictureLauncher.launch(uri)
         } catch (_: ActivityNotFoundException) {
-            deleteFileQuietly(pendingPhotoPath)
+            deleteTempProofFile(pendingPhotoPath)
             pendingPhotoPath = null
             Toast.makeText(this, "No camera app available on this device", Toast.LENGTH_SHORT).show()
         } catch (_: Exception) {
-            deleteFileQuietly(pendingPhotoPath)
+            deleteTempProofFile(pendingPhotoPath)
             pendingPhotoPath = null
             Toast.makeText(this, "Couldn't open camera right now", Toast.LENGTH_SHORT).show()
         }
@@ -867,27 +901,74 @@ class AlarmAlertActivity : ComponentActivity() {
         }
     }
 
-    private fun deleteFileQuietly(path: String?) {
+    private fun deleteTempProofFile(path: String?) {
         if (path.isNullOrBlank()) return
         try {
-            val file = File(path)
-            if (file.exists()) {
+            val tempDir = File(cacheDir, "proofs").canonicalFile
+            val file = File(path).canonicalFile
+            val tempPrefix = tempDir.path + File.separator
+            if (file.path.startsWith(tempPrefix) && file.exists()) {
                 file.delete()
             }
         } catch (_: Exception) {
-            // Best-effort cleanup.
+            // Best-effort cleanup of temp proof photos only.
         }
     }
 
     private fun cleanupProofFiles() {
-        deleteFileQuietly(capturedPhotoPath)
-        deleteFileQuietly(pendingPhotoPath)
+        deleteTempProofFile(capturedPhotoPath)
+        deleteTempProofFile(pendingPhotoPath)
         capturedPhotoPath = null
         pendingPhotoPath = null
     }
 
-    private fun completeAndFinish(reminderId: String, proofNote: String?) {
-        if (hasFinishedAction) return
+    private fun confirmPhotoProofAndFinish(reminderId: String) {
+        if (hasFinishedAction || isSavingPhotoProof) return
+        if (isTestMode) {
+            completeAndFinish(reminderId, "Photo proof verified", null)
+            return
+        }
+        val sourcePath = capturedPhotoPath
+        if (sourcePath.isNullOrBlank()) {
+            completeAndFinish(reminderId, "Photo proof verified", null)
+            return
+        }
+        isSavingPhotoProof = true
+        stopAlarmMedia()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val savedPath = runCatching {
+                ProofPhotoStore.saveVerifiedPhoto(
+                    context = this@AlarmAlertActivity,
+                    reminderId = reminderId,
+                    sourcePath = sourcePath
+                )
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                isSavingPhotoProof = false
+                if (reminderState?.id == reminderId) {
+                    completeAndFinish(reminderId, "Photo proof verified", savedPath)
+                } else {
+                    val nextOccurrence = repo.markCompleted(
+                        reminderId,
+                        "Photo proof verified",
+                        savedPath
+                    )
+                    AlarmScheduler.cancel(this@AlarmAlertActivity, reminderId)
+                    if (nextOccurrence != null) {
+                        AlarmScheduler.schedule(this@AlarmAlertActivity, nextOccurrence)
+                    }
+                    NudgeWidgetProvider.requestUpdate(this@AlarmAlertActivity)
+                }
+            }
+        }
+    }
+
+    private fun completeAndFinish(
+        reminderId: String,
+        proofNote: String?,
+        proofPhotoPath: String? = null
+    ) {
+        if (hasFinishedAction || isSavingPhotoProof) return
         hasFinishedAction = true
         stopAlarmMedia()
         stepTracker?.stop()
@@ -904,16 +985,17 @@ class AlarmAlertActivity : ComponentActivity() {
             return
         }
 
-        val nextOccurrence = repo.markCompleted(reminderId, proofNote)
+        val nextOccurrence = repo.markCompleted(reminderId, proofNote, proofPhotoPath)
         AlarmScheduler.cancel(this, reminderId)
         if (nextOccurrence != null) {
             AlarmScheduler.schedule(this, nextOccurrence)
         }
+        NudgeWidgetProvider.requestUpdate(this)
         finish()
     }
 
     private fun snoozeAndFinish(reminderId: String, minutes: Long) {
-        if (hasFinishedAction) return
+        if (hasFinishedAction || isSavingPhotoProof) return
         hasFinishedAction = true
         stopAlarmMedia()
         stepTracker?.stop()
@@ -935,11 +1017,12 @@ class AlarmAlertActivity : ComponentActivity() {
         if (updated != null) {
             AlarmScheduler.schedule(this, updated)
         }
+        NudgeWidgetProvider.requestUpdate(this)
         finish()
     }
 
     private fun snoozeUntilTomorrowAndFinish(reminderId: String) {
-        if (hasFinishedAction) return
+        if (hasFinishedAction || isSavingPhotoProof) return
         hasFinishedAction = true
         stopAlarmMedia()
         stepTracker?.stop()
@@ -961,6 +1044,7 @@ class AlarmAlertActivity : ComponentActivity() {
         if (updated != null) {
             AlarmScheduler.schedule(this, updated)
         }
+        NudgeWidgetProvider.requestUpdate(this)
         finish()
     }
 

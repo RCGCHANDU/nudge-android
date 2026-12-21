@@ -38,6 +38,8 @@ import androidx.compose.material.icons.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.Notifications
@@ -86,7 +88,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -123,6 +128,7 @@ fun HomeScreen(
     stepCount: Int,
     usingStepFallback: Boolean,
     resumeTick: Int = 0,
+    focusQuickCaptureTick: Int = 0,
     onOpenSettings: () -> Unit = {},
     onRequestNotifications: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
@@ -139,6 +145,7 @@ fun HomeScreen(
     val searchActive by viewModel.searchActive.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val inputText by viewModel.inputText.collectAsState()
+    val pendingSharedNote by viewModel.pendingSharedNote.collectAsState()
     val parsedPreview by viewModel.parsedPreview.collectAsState()
     val detailReminderId by viewModel.detailReminderId.collectAsState()
     val proofReminderId by viewModel.proofReminderId.collectAsState()
@@ -184,6 +191,8 @@ fun HomeScreen(
         !r.isCompleted && Instant.ofEpochMilli(r.triggerAtMillis).atZone(zoneId).toLocalDate().isAfter(today)
     }
     val allDoneList = reminders.filter { it.isCompleted }
+    val sevenDaysAgoMillis = nowMillis - 7L * 24L * 60L * 60L * 1000L
+    val doneThisWeek = allDoneList.count { (it.completedAtMillis ?: 0L) >= sevenDaysAgoMillis }
 
     val trimmedQuery = searchQuery.trim()
     val todayList = allTodayList.filterByQuery(trimmedQuery)
@@ -202,9 +211,12 @@ fun HomeScreen(
         bottomBar = {
             QuickCaptureBar(
                 text = inputText,
+                pendingSharedNote = pendingSharedNote,
                 parsedPreview = parsedPreview,
                 nowMillis = nowMillis,
+                focusQuickCaptureTick = focusQuickCaptureTick,
                 onTextChange = viewModel::onInputChanged,
+                onClearPendingSharedNote = viewModel::clearPendingSharedNote,
                 onPickTimeClick = { showDraftDateTimePicker = true },
                 onCycleUrgency = viewModel::cycleDraftUrgency,
                 onCycleProof = viewModel::cycleDraftProof,
@@ -337,9 +349,18 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text(
+                        text = if (doneThisWeek > 0) {
+                            "$doneThisWeek completed this week"
+                        } else {
+                            "0 completed this week · ${allDoneList.size} total"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     TextButton(
                         onClick = { showClearDoneConfirm = true },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -660,6 +681,13 @@ private fun ReminderCard(
                             text = formatRepeatLabel(reminder.repeatRule, reminder.customDays)
                         )
                     }
+                    if (reminder.repeatRule != RepeatRule.NONE && reminder.streakCount > 0) {
+                        MiniTag(
+                            icon = Icons.Rounded.LocalFireDepartment,
+                            text = formatStreakLabel(reminder.streakCount, reminder.repeatRule),
+                            isPositive = true
+                        )
+                    }
                     if (reminder.urgency == UrgencyLevel.URGENT && !reminder.isCompleted) {
                         MiniTag(
                             icon = Icons.Rounded.NotificationsActive,
@@ -736,16 +764,19 @@ private fun MiniTag(
     icon: ImageVector,
     text: String,
     isAlert: Boolean = false,
-    isWarning: Boolean = false
+    isWarning: Boolean = false,
+    isPositive: Boolean = false
 ) {
     val bg = when {
         isAlert -> MaterialTheme.colorScheme.errorContainer
         isWarning -> MaterialTheme.colorScheme.secondaryContainer
+        isPositive -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceVariant
     }
     val fg = when {
         isAlert -> MaterialTheme.colorScheme.onErrorContainer
         isWarning -> MaterialTheme.colorScheme.onSecondaryContainer
+        isPositive -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Row(
@@ -858,9 +889,12 @@ private fun EmptyState(
 @Composable
 private fun QuickCaptureBar(
     text: String,
+    pendingSharedNote: String,
     parsedPreview: ParsedReminder?,
     nowMillis: Long,
+    focusQuickCaptureTick: Int,
     onTextChange: (String) -> Unit,
+    onClearPendingSharedNote: () -> Unit,
     onPickTimeClick: () -> Unit,
     onCycleUrgency: () -> Unit,
     onCycleProof: () -> Unit,
@@ -870,6 +904,19 @@ private fun QuickCaptureBar(
     onVoiceClick: () -> Unit,
     onAddClick: () -> Unit
 ) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(focusQuickCaptureTick) {
+        if (focusQuickCaptureTick > 0) {
+            delay(120L)
+            runCatching {
+                focusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 4.dp,
@@ -884,6 +931,41 @@ private fun QuickCaptureBar(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (pendingSharedNote.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, top = 4.dp, end = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Note attached: ${pendingSharedNote.replace('\n', ' ')}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onClearPendingSharedNote,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove attached note",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             if (parsedPreview != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -971,7 +1053,9 @@ private fun QuickCaptureBar(
                         }
                     ),
                     shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(focusRequester),
                     trailingIcon = {
                         IconButton(onClick = onVoiceClick) {
                             Icon(
@@ -1183,6 +1267,77 @@ private fun ReminderDetailSheet(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        }
+
+        // Streak stat row for repeating reminders
+        if (reminder.repeatRule != RepeatRule.NONE && (reminder.streakCount > 0 || reminder.bestStreak > 0)) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocalFireDepartment,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Streak: ${reminder.streakCount} · Best: ${reminder.bestStreak}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+        }
+
+        // Saved private proof photo for completed reminders
+        val savedProofPhotoPath = reminder.proofPhotoPath
+        if (reminder.isCompleted && !savedProofPhotoPath.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Private proof photo (stays only in Nudge)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    SavedProofPhotoPreview(
+                        photoFilePath = savedProofPhotoPath,
+                        contentDescription = "Saved proof photo for ${reminder.title}",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(190.dp)
+                    )
+                }
             }
         }
 
@@ -1646,6 +1801,11 @@ private fun proofIcon(type: ProofType): ImageVector = when (type) {
     ProofType.STEPS -> Icons.Rounded.DirectionsWalk
     ProofType.NFC -> Icons.Rounded.Nfc
     ProofType.NONE -> Icons.Rounded.CheckCircleOutline
+}
+
+private fun formatStreakLabel(count: Int, repeatRule: RepeatRule): String = when (repeatRule) {
+    RepeatRule.DAILY, RepeatRule.WEEKDAYS -> "$count-day streak"
+    else -> "$count in a row"
 }
 
 private fun formatTriggerTime(millis: Long, nowMillis: Long = System.currentTimeMillis()): String {

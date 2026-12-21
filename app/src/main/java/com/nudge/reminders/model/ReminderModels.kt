@@ -38,7 +38,8 @@ data class NudgeSettings(
     val quietEndMinute: Int = 0,
     val defaultSnoozeMinutes: Int = 10,
     val calmFollowUpMinutes: Int = 15,
-    val alarmSoundMode: AlarmSoundMode = AlarmSoundMode.ALARM
+    val alarmSoundMode: AlarmSoundMode = AlarmSoundMode.ALARM,
+    val hasCompletedOnboarding: Boolean = false
 )
 
 data class MicroStep(
@@ -68,7 +69,10 @@ data class Reminder(
     val anchorMinute: Int? = null,
     val followUpCount: Int = 0,
     val note: String = "",
-    val customDays: Set<Int> = emptySet()
+    val customDays: Set<Int> = emptySet(),
+    val streakCount: Int = 0,
+    val bestStreak: Int = 0,
+    val proofPhotoPath: String? = null
 ) {
     fun anchorLocalTime(): LocalTime? {
         val h = anchorHour ?: return null

@@ -478,4 +478,129 @@ class EscalationEngineTest {
         assertEquals(7, customTomorrow.hour)
         assertEquals(30, customTomorrow.minute)
     }
+
+    @Test
+    fun nextStreakCountReturnsZeroForNonRepeatingReminders() {
+        val scheduled = ZonedDateTime.of(2026, 12, 21, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(0, EscalationEngine.nextStreakCount(0, scheduled, scheduled, RepeatRule.NONE, zone))
+        assertEquals(0, EscalationEngine.nextStreakCount(5, scheduled, scheduled, RepeatRule.NONE, zone))
+        assertEquals(0, EscalationEngine.nextStreakCount(5, scheduled, scheduled + 86_400_000L * 5, RepeatRule.NONE, zone))
+    }
+
+    @Test
+    fun nextStreakCountDailyHandlesOnTimeEarlyAfterMidnightAndMissed() {
+        val scheduledMorning = ZonedDateTime.of(2026, 12, 21, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        // Starting from 0 on-time -> 1
+        assertEquals(1, EscalationEngine.nextStreakCount(0, scheduledMorning, scheduledMorning + 60_000L, RepeatRule.DAILY, zone))
+
+        // Early completion (same morning before trigger, or previous evening) still increments
+        val earlySameDay = ZonedDateTime.of(2026, 12, 21, 7, 15, 0, 0, zone).toInstant().toEpochMilli()
+        val earlyPrevDay = ZonedDateTime.of(2026, 12, 20, 22, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(4, EscalationEngine.nextStreakCount(3, scheduledMorning, earlySameDay, RepeatRule.DAILY, zone))
+        assertEquals(4, EscalationEngine.nextStreakCount(3, scheduledMorning, earlyPrevDay, RepeatRule.DAILY, zone))
+
+        // Slightly after midnight grace (23:45 scheduled -> 00:20 next day)
+        val lateNightScheduled = ZonedDateTime.of(2026, 12, 21, 23, 45, 0, 0, zone).toInstant().toEpochMilli()
+        val afterMidnight = ZonedDateTime.of(2026, 12, 22, 0, 20, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(5, EscalationEngine.nextStreakCount(4, lateNightScheduled, afterMidnight, RepeatRule.DAILY, zone))
+
+        // End of next calendar day boundary (Dec 22 23:59) -> still within +1 day grace
+        val endOfNextDay = ZonedDateTime.of(2026, 12, 22, 23, 59, 59, 0, zone).toInstant().toEpochMilli()
+        assertEquals(5, EscalationEngine.nextStreakCount(4, scheduledMorning, endOfNextDay, RepeatRule.DAILY, zone))
+
+        // Past grace window (Dec 23 00:00 or multiple days later) -> fresh start at 1
+        val twoDaysLater = ZonedDateTime.of(2026, 12, 23, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val fiveDaysLater = ZonedDateTime.of(2026, 12, 26, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(1, EscalationEngine.nextStreakCount(4, scheduledMorning, twoDaysLater, RepeatRule.DAILY, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(12, scheduledMorning, fiveDaysLater, RepeatRule.DAILY, zone))
+
+        // Negative current streak coerces safely to 0 before incrementing
+        assertEquals(1, EscalationEngine.nextStreakCount(-3, scheduledMorning, scheduledMorning, RepeatRule.DAILY, zone))
+    }
+
+    @Test
+    fun nextStreakCountWeekdaysHonorsNextDayGraceAndResetsWhenMissed() {
+        // Friday Dec 25, 2026 09:00 UTC
+        val friday = ZonedDateTime.of(2026, 12, 25, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val fridayEvening = ZonedDateTime.of(2026, 12, 25, 19, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val saturdayGrace = ZonedDateTime.of(2026, 12, 26, 14, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val sundayLate = ZonedDateTime.of(2026, 12, 27, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val mondayLate = ZonedDateTime.of(2026, 12, 28, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertEquals(3, EscalationEngine.nextStreakCount(2, friday, fridayEvening, RepeatRule.WEEKDAYS, zone))
+        assertEquals(3, EscalationEngine.nextStreakCount(2, friday, saturdayGrace, RepeatRule.WEEKDAYS, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(2, friday, sundayLate, RepeatRule.WEEKDAYS, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(7, friday, mondayLate, RepeatRule.WEEKDAYS, zone))
+    }
+
+    @Test
+    fun nextStreakCountWeeklyAndCustomDaysAllowTwoDayGrace() {
+        // Monday Dec 21, 2026 09:00 UTC
+        val monday = ZonedDateTime.of(2026, 12, 21, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val earlySunday = ZonedDateTime.of(2026, 12, 20, 18, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val wednesdayEnd = ZonedDateTime.of(2026, 12, 23, 23, 59, 0, 0, zone).toInstant().toEpochMilli()
+        val thursdayStart = ZonedDateTime.of(2026, 12, 24, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertEquals(6, EscalationEngine.nextStreakCount(5, monday, earlySunday, RepeatRule.WEEKLY, zone))
+        assertEquals(6, EscalationEngine.nextStreakCount(5, monday, wednesdayEnd, RepeatRule.WEEKLY, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(5, monday, thursdayStart, RepeatRule.WEEKLY, zone))
+
+        assertEquals(4, EscalationEngine.nextStreakCount(3, monday, earlySunday, RepeatRule.CUSTOM_DAYS, zone))
+        assertEquals(4, EscalationEngine.nextStreakCount(3, monday, wednesdayEnd, RepeatRule.CUSTOM_DAYS, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(3, monday, thursdayStart, RepeatRule.CUSTOM_DAYS, zone))
+    }
+
+    @Test
+    fun nextStreakCountMonthlyAllowsFiveDayGraceAcrossMonthRollover() {
+        // Jan 31, 2026 09:00 UTC -> +5 days is Feb 5, 2026
+        val jan31 = ZonedDateTime.of(2026, 1, 31, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val jan30Early = ZonedDateTime.of(2026, 1, 30, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val feb5End = ZonedDateTime.of(2026, 2, 5, 23, 59, 0, 0, zone).toInstant().toEpochMilli()
+        val feb6Start = ZonedDateTime.of(2026, 2, 6, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertEquals(7, EscalationEngine.nextStreakCount(6, jan31, jan30Early, RepeatRule.MONTHLY, zone))
+        assertEquals(7, EscalationEngine.nextStreakCount(6, jan31, feb5End, RepeatRule.MONTHLY, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(6, jan31, feb6Start, RepeatRule.MONTHLY, zone))
+    }
+
+    @Test
+    fun nextStreakCountHourly2UsesThreeHourWindow() {
+        val scheduled = ZonedDateTime.of(2026, 12, 21, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val early = scheduled - 30 * 60_000L
+        val exactBoundary = scheduled + 3L * 3_600_000L
+        val justPastBoundary = exactBoundary + 1L
+        val muchLater = scheduled + 10L * 3_600_000L
+
+        assertEquals(5, EscalationEngine.nextStreakCount(4, scheduled, early, RepeatRule.HOURLY_2, zone))
+        assertEquals(5, EscalationEngine.nextStreakCount(4, scheduled, scheduled, RepeatRule.HOURLY_2, zone))
+        assertEquals(5, EscalationEngine.nextStreakCount(4, scheduled, exactBoundary, RepeatRule.HOURLY_2, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(4, scheduled, justPastBoundary, RepeatRule.HOURLY_2, zone))
+        assertEquals(1, EscalationEngine.nextStreakCount(4, scheduled, muchLater, RepeatRule.HOURLY_2, zone))
+    }
+
+    @Test
+    fun nextStreakCountRespectsProvidedTimeZone() {
+        val ny = ZoneId.of("America/New_York")
+        // Dec 21 22:00 EST (Dec 22 03:00 UTC)
+        val scheduled = ZonedDateTime.of(2026, 12, 21, 22, 0, 0, 0, ny).toInstant().toEpochMilli()
+        // Dec 22 22:30 EST -> local date is Dec 22 (within +1 day in NY)
+        val nextEveningNy = ZonedDateTime.of(2026, 12, 22, 22, 30, 0, 0, ny).toInstant().toEpochMilli()
+        // Dec 23 00:30 EST -> local date is Dec 23 (missed in NY)
+        val pastGraceNy = ZonedDateTime.of(2026, 12, 23, 0, 30, 0, 0, ny).toInstant().toEpochMilli()
+
+        assertEquals(4, EscalationEngine.nextStreakCount(3, scheduled, nextEveningNy, RepeatRule.DAILY, ny))
+        assertEquals(1, EscalationEngine.nextStreakCount(3, scheduled, pastGraceNy, RepeatRule.DAILY, ny))
+    }
+
+    @Test
+    fun v1ModelDefaultsPreserveBackwardCompatibility() {
+        val defaultSettings = NudgeSettings()
+        assertFalse(defaultSettings.hasCompletedOnboarding)
+
+        val defaultReminder = Reminder(id = "r1", title = "Drink water", triggerAtMillis = 1_000L)
+        assertEquals(0, defaultReminder.streakCount)
+        assertEquals(0, defaultReminder.bestStreak)
+        assertNull(defaultReminder.proofPhotoPath)
+    }
 }

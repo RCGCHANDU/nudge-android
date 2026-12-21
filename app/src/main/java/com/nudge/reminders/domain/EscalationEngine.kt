@@ -181,6 +181,50 @@ object EscalationEngine {
         return candidate.toInstant().toEpochMilli()
     }
 
+    /**
+     * Computes the updated streak count when a reminder occurrence is completed.
+     * - Non-repeating reminders always return 0.
+     * - Repeating reminders increment when completed within a fair grace window for their rule,
+     *   otherwise reset to 1 (a fresh start today).
+     */
+    fun nextStreakCount(
+        currentStreak: Int,
+        scheduledTriggerMillis: Long,
+        completedAtMillis: Long,
+        rule: RepeatRule,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Int {
+        if (rule == RepeatRule.NONE) return 0
+
+        val onTime = when (rule) {
+            RepeatRule.HOURLY_2 -> {
+                completedAtMillis <= scheduledTriggerMillis + 3L * 3_600_000L
+            }
+            RepeatRule.DAILY, RepeatRule.WEEKDAYS -> {
+                val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
+                val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
+                !completedDate.isAfter(scheduledDate.plusDays(1))
+            }
+            RepeatRule.WEEKLY, RepeatRule.CUSTOM_DAYS -> {
+                val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
+                val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
+                !completedDate.isAfter(scheduledDate.plusDays(2))
+            }
+            RepeatRule.MONTHLY -> {
+                val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
+                val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
+                !completedDate.isAfter(scheduledDate.plusDays(5))
+            }
+            RepeatRule.NONE -> false
+        }
+
+        return if (onTime) {
+            currentStreak.coerceAtLeast(0) + 1
+        } else {
+            1
+        }
+    }
+
     fun isInQuietHours(dateTime: ZonedDateTime, settings: NudgeSettings): Boolean {
         if (!settings.quietHoursEnabled) return false
         val start = LocalTime.of(

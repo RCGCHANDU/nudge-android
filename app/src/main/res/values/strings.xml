@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Nudge</string>
+    <string name="tile_voice_nudge">Voice Nudge</string>
+    <string name="tile_voice_subtitle">Speak reminder</string>
+    <string name="widget_name">Nudge Reminders</string>
+    <string name="widget_description">See upcoming reminders and capture new ones by voice or text.</string>
+    <string name="widget_subtitle_clear">All clear</string>
+    <string name="widget_empty">Nothing pressing right now. Stay calm.</string>
+    <string name="widget_btn_voice">Mic</string>
+    <string name="widget_btn_add">+ Add</string>
+    <string name="widget_btn_voice_cd">Capture reminder by voice</string>
+    <string name="widget_btn_add_cd">Add a new reminder</string>
 </resources>

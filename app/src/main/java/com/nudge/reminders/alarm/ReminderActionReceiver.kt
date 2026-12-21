@@ -6,6 +6,7 @@ import android.content.Intent
 import com.nudge.reminders.data.ReminderRepository
 import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.model.ProofType
+import com.nudge.reminders.widget.NudgeWidgetProvider
 
 class ReminderActionReceiver : BroadcastReceiver() {
 
@@ -15,6 +16,7 @@ class ReminderActionReceiver : BroadcastReceiver() {
         val reminder = repo.getById(reminderId) ?: return
         if (reminder.isCompleted) {
             AlarmScheduler.cancel(context, reminderId)
+            NudgeWidgetProvider.requestUpdate(context)
             return
         }
 
@@ -30,6 +32,7 @@ class ReminderActionReceiver : BroadcastReceiver() {
                 if (nextOccurrence != null) {
                     AlarmScheduler.schedule(context, nextOccurrence)
                 }
+                NudgeWidgetProvider.requestUpdate(context)
             }
             ACTION_SNOOZE -> {
                 AlarmScheduler.cancel(context, reminderId)
@@ -42,6 +45,7 @@ class ReminderActionReceiver : BroadcastReceiver() {
                 if (updated != null) {
                     AlarmScheduler.schedule(context, updated)
                 }
+                NudgeWidgetProvider.requestUpdate(context)
             }
         }
     }

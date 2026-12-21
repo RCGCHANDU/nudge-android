@@ -3,6 +3,7 @@ package com.nudge.reminders.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.nudge.reminders.widget.NudgeWidgetProvider
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -13,6 +14,7 @@ class BootReceiver : BroadcastReceiver() {
             ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
                 NotificationChannels.ensureCreated(context)
                 AlarmScheduler.rescheduleAll(context)
+                NudgeWidgetProvider.requestUpdate(context)
             }
         }
     }

@@ -13,6 +13,7 @@ import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.UrgencyLevel
+import com.nudge.reminders.widget.NudgeWidgetProvider
 import java.time.ZonedDateTime
 
 class AlarmReceiver : BroadcastReceiver() {
@@ -249,5 +250,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 }
             }
         }
+
+        NudgeWidgetProvider.requestUpdate(context)
     }
 }

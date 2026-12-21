@@ -109,21 +109,46 @@ class ReminderRepository private constructor(context: Context) {
 
     /**
      * Marks a reminder done (idempotent: returns null immediately if already completed).
-     * If recurring, returns the newly scheduled next occurrence; otherwise returns null.
+     * Updates streak counters for recurring reminders, saves any verified private proof photo path,
+     * and returns the newly scheduled next occurrence if recurring; otherwise returns null.
      */
-    fun markCompleted(id: String, proofNote: String? = null): Reminder? {
+    fun markCompleted(
+        id: String,
+        proofNote: String? = null,
+        proofPhotoPath: String? = null
+    ): Reminder? {
         ensureMigratedIfUnlocked()
         synchronized(lock) {
             val current = _reminders.value.firstOrNull { it.id == id } ?: return null
             if (current.isCompleted) return null
 
             val now = System.currentTimeMillis()
+            val normalizedProofPhotoPath = proofPhotoPath?.takeIf { it.isNotBlank() }
+            val nextStreak = if (current.repeatRule != RepeatRule.NONE) {
+                EscalationEngine.nextStreakCount(
+                    currentStreak = current.streakCount,
+                    scheduledTriggerMillis = current.triggerAtMillis,
+                    completedAtMillis = now,
+                    rule = current.repeatRule
+                )
+            } else {
+                0
+            }
+            val nextBest = if (current.repeatRule != RepeatRule.NONE) {
+                maxOf(current.bestStreak, nextStreak)
+            } else {
+                current.bestStreak
+            }
+
             val completed = current.copy(
                 isCompleted = true,
                 completedAtMillis = now,
                 escalationStage = 0,
                 followUpCount = 0,
-                lastProofNote = proofNote
+                lastProofNote = proofNote,
+                streakCount = nextStreak,
+                bestStreak = nextBest,
+                proofPhotoPath = normalizedProofPhotoPath
             )
             val mutable = _reminders.value.map { if (it.id == id) completed else it }.toMutableList()
 
@@ -157,7 +182,10 @@ class ReminderRepository private constructor(context: Context) {
                     isCompleted = false,
                     completedAtMillis = null,
                     lastProofNote = null,
-                    createdAtMillis = now
+                    createdAtMillis = now,
+                    streakCount = nextStreak,
+                    bestStreak = nextBest,
+                    proofPhotoPath = null
                 ).also { mutable.add(it) }
             } else {
                 null
@@ -198,7 +226,8 @@ class ReminderRepository private constructor(context: Context) {
                     escalationStage = 0,
                     snoozeCount = 0,
                     followUpCount = 0,
-                    lastProofNote = null
+                    lastProofNote = null,
+                    proofPhotoPath = null
                 ),
                 existing = current
             )
@@ -256,6 +285,26 @@ class ReminderRepository private constructor(context: Context) {
         }
     }
 
+    /**
+     * Atomically clears saved local proof photo path references across all stored reminders
+     * and persists the updated state.
+     */
+    fun clearAllProofPhotoRefs() {
+        ensureMigratedIfUnlocked()
+        synchronized(lock) {
+            val current = _reminders.value
+            if (current.none { it.proofPhotoPath != null }) return
+            val cleared = current.map { reminder ->
+                if (reminder.proofPhotoPath != null) {
+                    reminder.copy(proofPhotoPath = null)
+                } else {
+                    reminder
+                }
+            }
+            commitLocked(sortReminders(cleared))
+        }
+    }
+
     fun restoreMany(items: List<Reminder>) {
         if (items.isEmpty()) return
         ensureMigratedIfUnlocked()
@@ -274,7 +323,7 @@ class ReminderRepository private constructor(context: Context) {
         ensureMigratedIfUnlocked()
         val snapshot = synchronized(lock) { _reminders.value.toList() }
         val array = JSONArray()
-        snapshot.forEach { array.put(toJson(it)) }
+        snapshot.forEach { array.put(toJson(it, includeProofPhotoPath = false)) }
         return array.toString(2)
     }
 
@@ -290,7 +339,13 @@ class ReminderRepository private constructor(context: Context) {
                     if (obj.isNull("id") || obj.isNull("title") || obj.isNull("triggerAtMillis")) {
                         continue
                     }
-                    val reminder = fromJson(obj)
+                    val rawReminder = fromJson(obj)
+                    val safePhotoPath = rawReminder.proofPhotoPath?.takeIf { isValidLocalProofPhoto(it) }
+                    val reminder = if (safePhotoPath != rawReminder.proofPhotoPath) {
+                        rawReminder.copy(proofPhotoPath = safePhotoPath)
+                    } else {
+                        rawReminder
+                    }
                     if (reminder.id.isNotBlank() &&
                         reminder.title.isNotBlank() &&
                         reminder.triggerAtMillis > 0L
@@ -529,7 +584,18 @@ class ReminderRepository private constructor(context: Context) {
         }
     }
 
-    private fun toJson(r: Reminder): JSONObject = JSONObject().apply {
+    private fun isValidLocalProofPhoto(path: String): Boolean {
+        return try {
+            val file = File(path).canonicalFile
+            if (!file.exists() || !file.isFile || file.length() <= 0L) return false
+            val historyDir = File(appContext.filesDir, "proof_history").canonicalFile
+            file.parentFile == historyDir
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun toJson(r: Reminder, includeProofPhotoPath: Boolean = true): JSONObject = JSONObject().apply {
         put("id", r.id)
         put("title", r.title)
         put("triggerAtMillis", r.triggerAtMillis)
@@ -549,6 +615,12 @@ class ReminderRepository private constructor(context: Context) {
         if (r.anchorMinute != null) put("anchorMinute", r.anchorMinute) else put("anchorMinute", JSONObject.NULL)
         put("followUpCount", r.followUpCount)
         put("note", r.note)
+        put("streakCount", r.streakCount.coerceAtLeast(0))
+        put("bestStreak", maxOf(r.bestStreak, r.streakCount).coerceAtLeast(0))
+        if (includeProofPhotoPath) {
+            val photoPath = r.proofPhotoPath?.takeIf { it.isNotBlank() }
+            if (photoPath != null) put("proofPhotoPath", photoPath) else put("proofPhotoPath", JSONObject.NULL)
+        }
         val customDaysArray = JSONArray()
         r.customDays.filter { it in 1..7 }.sorted().forEach { customDaysArray.put(it) }
         put("customDays", customDaysArray)
@@ -602,6 +674,13 @@ class ReminderRepository private constructor(context: Context) {
             }
         }
         val note = if (o.isNull("note")) "" else o.optString("note", "")
+        val streakCount = o.optInt("streakCount", 0).coerceAtLeast(0)
+        val bestStreak = maxOf(o.optInt("bestStreak", 0).coerceAtLeast(0), streakCount)
+        val proofPhotoPath = if (o.isNull("proofPhotoPath")) {
+            null
+        } else {
+            o.optString("proofPhotoPath").takeIf { it.isNotBlank() }
+        }
         return Reminder(
             id = o.getString("id"),
             title = o.getString("title"),
@@ -623,7 +702,10 @@ class ReminderRepository private constructor(context: Context) {
             anchorMinute = anchorMinute,
             followUpCount = o.optInt("followUpCount", 0).coerceAtLeast(0),
             note = note,
-            customDays = customDays
+            customDays = customDays,
+            streakCount = streakCount,
+            bestStreak = bestStreak,
+            proofPhotoPath = proofPhotoPath
         )
     }
 

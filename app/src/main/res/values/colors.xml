@@ -2,4 +2,11 @@
 <resources>
     <color name="nudge_sage_bg">#5A7D6C</color>
     <color name="nudge_stone">#F6F4EF</color>
+
+    <color name="widget_surface">#FFFFFF</color>
+    <color name="widget_text_primary">#1F2320</color>
+    <color name="widget_text_secondary">#666E68</color>
+    <color name="widget_button_bg">#DCE8E0</color>
+    <color name="widget_button_fg">#172C22</color>
+    <color name="widget_accent">#4F7362</color>
 </resources>
