@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.nudge.reminders.data.ReminderRepository
+import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.model.ProofType
 
 class ReminderActionReceiver : BroadcastReceiver() {
@@ -32,7 +33,12 @@ class ReminderActionReceiver : BroadcastReceiver() {
             }
             ACTION_SNOOZE -> {
                 AlarmScheduler.cancel(context, reminderId)
-                val updated = repo.recordSnooze(reminderId, snoozeMinutes = 10L)
+                val snoozeMinutes = SettingsRepository.getInstance(context)
+                    .current()
+                    .defaultSnoozeMinutes
+                    .coerceAtLeast(1)
+                    .toLong()
+                val updated = repo.recordSnooze(reminderId, snoozeMinutes)
                 if (updated != null) {
                     AlarmScheduler.schedule(context, updated)
                 }

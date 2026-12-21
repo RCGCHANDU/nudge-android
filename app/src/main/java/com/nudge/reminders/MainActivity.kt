@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
 import com.nudge.reminders.alarm.AlarmScheduler
 import com.nudge.reminders.alarm.NotificationChannels
 import com.nudge.reminders.model.ProofType
@@ -37,7 +39,12 @@ import com.nudge.reminders.proof.NfcHelper
 import com.nudge.reminders.proof.StepTracker
 import com.nudge.reminders.ui.HomeScreen
 import com.nudge.reminders.ui.NudgeViewModel
+import com.nudge.reminders.ui.SettingsScreen
 import com.nudge.reminders.ui.theme.NudgeTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -62,6 +69,7 @@ class MainActivity : ComponentActivity() {
     private var usingStepFallback by mutableStateOf(false)
     private var activeStepReminderId: String? = null
     private var resumeTick by mutableIntStateOf(0)
+    private var showSettings by mutableStateOf(false)
 
     private lateinit var stepTracker: StepTracker
 
@@ -164,6 +172,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        val json = viewModel.exportRemindersJson()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val saved = runCatching {
+                val stream = runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+                    ?: contentResolver.openOutputStream(uri)
+                stream?.bufferedWriter(Charsets.UTF_8)?.use { writer ->
+                    writer.write(json)
+                } != null
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                if (saved) {
+                    viewModel.showMessage("Backup saved")
+                } else {
+                    viewModel.showMessage("Couldn't save backup file")
+                }
+            }
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val raw = runCatching {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    readBoundedUtf8(stream, MAX_BACKUP_BYTES)
+                }
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (raw != null) {
+                    viewModel.importRemindersJson(raw)
+                } else {
+                    viewModel.showMessage("Couldn't read that backup file")
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -176,6 +227,7 @@ class MainActivity : ComponentActivity() {
             stepCount = savedInstanceState.getInt(KEY_STEP_COUNT, 0)
             activeStepReminderId = savedInstanceState.getString(KEY_ACTIVE_STEP_REMINDER_ID)
             nfcMismatchMessage = savedInstanceState.getString(KEY_NFC_MISMATCH_MESSAGE)
+            showSettings = savedInstanceState.getBoolean(KEY_SHOW_SETTINGS, false)
             viewModel.restoreProofReminder(savedInstanceState.getString(KEY_PROOF_REMINDER_ID))
         } else {
             pruneStaleProofFiles()
@@ -201,9 +253,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             NudgeTheme {
                 val reminders by viewModel.reminders.collectAsState()
+                val settings by viewModel.settings.collectAsState()
+                val statusNotice by viewModel.statusNotice.collectAsState()
                 val proofReminderId by viewModel.proofReminderId.collectAsState()
                 val pairingReminderId by viewModel.pairingReminderId.collectAsState()
                 val proofReminder = proofReminderId?.let { id -> reminders.firstOrNull { it.id == id } }
+
+                BackHandler(enabled = showSettings) {
+                    showSettings = false
+                }
 
                 LaunchedEffect(proofReminderId, proofReminder?.isCompleted) {
                     if (proofReminderId != null && (proofReminder == null || proofReminder.isCompleted)) {
@@ -233,47 +291,63 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(pairingReminderId, proofReminder?.id, proofReminder?.proofType, proofReminder?.isCompleted, nfcEnabled) {
+                LaunchedEffect(showSettings, pairingReminderId, proofReminder?.id, proofReminder?.proofType, proofReminder?.isCompleted, nfcEnabled) {
                     updateNfcForegroundDispatch()
                 }
 
-                HomeScreen(
-                    viewModel = viewModel,
-                    notificationsAllowed = notificationsAllowed,
-                    exactAlarmsAllowed = exactAlarmsAllowed,
-                    fullScreenIntentAllowed = fullScreenIntentAllowed,
-                    nfcSupported = nfcSupported,
-                    nfcEnabled = nfcEnabled,
-                    nfcMismatchMessage = nfcMismatchMessage,
-                    photoFilePath = capturedPhotoFilePath,
-                    stepCount = stepCount,
-                    usingStepFallback = usingStepFallback,
-                    resumeTick = resumeTick,
-                    onRequestNotifications = ::requestNotificationsPermission,
-                    onOpenExactAlarmSettings = ::openExactAlarmSettings,
-                    onOpenFullScreenIntentSettings = ::openFullScreenIntentSettings,
-                    onStartVoiceInput = ::launchVoiceInput,
-                    onTestReminderNow = { reminder ->
-                        val testIntent = Intent(this, AlarmAlertActivity::class.java).apply {
-                            putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
-                            putExtra(AlarmScheduler.EXTRA_TEST_MODE, true)
-                            putExtra(AlarmScheduler.EXTRA_SHOULD_RING, true)
-                        }
-                        startActivity(testIntent)
-                    },
-                    onTakeProofPhoto = ::requestCameraAndLaunch,
-                    onConfirmProofPhoto = { reminder ->
-                        clearCapturedPhoto(deleteFile = true)
-                        nfcMismatchMessage = null
-                        viewModel.completeReminder(reminder.id, proofNote = "Photo proof verified")
-                    },
-                    onOverrideProof = { reminder, reason ->
-                        clearCapturedPhoto(deleteFile = true)
-                        nfcMismatchMessage = null
-                        viewModel.completeReminder(reminder.id, proofNote = "Override: $reason")
-                    },
-                    onCloseProofDialog = ::closeHomeProofDialog
-                )
+                if (showSettings) {
+                    SettingsScreen(
+                        settings = settings,
+                        statusNotice = statusNotice,
+                        onClearStatusNotice = viewModel::clearStatusNotice,
+                        onUpdateSettings = viewModel::updateSettings,
+                        onExportBackup = ::launchExportBackup,
+                        onImportBackup = ::launchImportBackup,
+                        onBack = { showSettings = false }
+                    )
+                } else {
+                    HomeScreen(
+                        viewModel = viewModel,
+                        notificationsAllowed = notificationsAllowed,
+                        exactAlarmsAllowed = exactAlarmsAllowed,
+                        fullScreenIntentAllowed = fullScreenIntentAllowed,
+                        nfcSupported = nfcSupported,
+                        nfcEnabled = nfcEnabled,
+                        nfcMismatchMessage = nfcMismatchMessage,
+                        photoFilePath = capturedPhotoFilePath,
+                        stepCount = stepCount,
+                        usingStepFallback = usingStepFallback,
+                        resumeTick = resumeTick,
+                        onOpenSettings = {
+                            viewModel.clearCurrentStatusNotice()
+                            showSettings = true
+                        },
+                        onRequestNotifications = ::requestNotificationsPermission,
+                        onOpenExactAlarmSettings = ::openExactAlarmSettings,
+                        onOpenFullScreenIntentSettings = ::openFullScreenIntentSettings,
+                        onStartVoiceInput = ::launchVoiceInput,
+                        onTestReminderNow = { reminder ->
+                            val testIntent = Intent(this, AlarmAlertActivity::class.java).apply {
+                                putExtra(AlarmScheduler.EXTRA_REMINDER_ID, reminder.id)
+                                putExtra(AlarmScheduler.EXTRA_TEST_MODE, true)
+                                putExtra(AlarmScheduler.EXTRA_SHOULD_RING, true)
+                            }
+                            startActivity(testIntent)
+                        },
+                        onTakeProofPhoto = ::requestCameraAndLaunch,
+                        onConfirmProofPhoto = { reminder ->
+                            clearCapturedPhoto(deleteFile = true)
+                            nfcMismatchMessage = null
+                            viewModel.completeReminder(reminder.id, proofNote = "Photo proof verified")
+                        },
+                        onOverrideProof = { reminder, reason ->
+                            clearCapturedPhoto(deleteFile = true)
+                            nfcMismatchMessage = null
+                            viewModel.completeReminder(reminder.id, proofNote = "Override: $reason")
+                        },
+                        onCloseProofDialog = ::closeHomeProofDialog
+                    )
+                }
             }
         }
     }
@@ -287,6 +361,7 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_ACTIVE_STEP_REMINDER_ID, activeStepReminderId)
         outState.putString(KEY_PROOF_REMINDER_ID, viewModel.proofReminderId.value)
         outState.putString(KEY_NFC_MISMATCH_MESSAGE, nfcMismatchMessage)
+        outState.putBoolean(KEY_SHOW_SETTINGS, showSettings)
     }
 
     override fun onStart() {
@@ -391,6 +466,7 @@ class MainActivity : ComponentActivity() {
         val breakdownId = intent?.getStringExtra(EXTRA_OPEN_BREAKDOWN_ID)
         if (!breakdownId.isNullOrBlank()) {
             intent.removeExtra(EXTRA_OPEN_BREAKDOWN_ID)
+            showSettings = false
             viewModel.openDetail(breakdownId)
         }
     }
@@ -420,6 +496,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shouldListenForNfc(): Boolean {
+        if (showSettings) return false
         if (!nfcSupported || !nfcEnabled) return false
         if (viewModel.pairingReminderId.value != null) return true
         val activeProofId = viewModel.proofReminderId.value ?: return false
@@ -549,6 +626,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun launchExportBackup() {
+        try {
+            exportBackupLauncher.launch(DEFAULT_BACKUP_FILENAME)
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showMessage("No file picker is available on this device")
+        }
+    }
+
+    private fun launchImportBackup() {
+        try {
+            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showMessage("No file picker is available on this device")
+        }
+    }
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int): String? {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            output.write(buffer, 0, read)
+        }
+        return output.toString(Charsets.UTF_8.name())
+    }
+
     private fun requestCameraAndLaunch(reminder: Reminder) {
         pendingPhotoReminderId = reminder.id
         val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
@@ -610,6 +717,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_BREAKDOWN_ID = "extra_open_breakdown_id"
 
+        private const val DEFAULT_BACKUP_FILENAME = "nudge-backup.json"
+        private const val MAX_BACKUP_BYTES = 10 * 1024 * 1024
+
         private const val PREFS_PERMISSIONS = "nudge_permission_prefs"
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
         private const val KEY_ASKED_CAMERA = "asked_camera"
@@ -621,6 +731,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_ACTIVE_STEP_REMINDER_ID = "state_active_step_reminder_id"
         private const val KEY_PROOF_REMINDER_ID = "state_proof_reminder_id"
         private const val KEY_NFC_MISMATCH_MESSAGE = "state_nfc_mismatch_message"
+        private const val KEY_SHOW_SETTINGS = "state_show_settings"
 
         private const val STALE_PROOF_MAX_AGE_MS = 60 * 60_000L
     }

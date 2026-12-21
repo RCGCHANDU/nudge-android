@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.nudge.reminders.data.ReminderRepository
+import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.UrgencyLevel
@@ -56,6 +57,12 @@ object AlarmScheduler {
         scheduleInternal(context, reminder.id, triggerAt, isFollowUp = true)
     }
 
+    fun scheduleFollowUpAt(context: Context, reminder: Reminder, triggerAtMillis: Long) {
+        if (reminder.isCompleted) return
+        val target = maxOf(triggerAtMillis, System.currentTimeMillis() + 1_000L)
+        scheduleInternal(context, reminder.id, target, isFollowUp = true)
+    }
+
     fun cancelFollowUp(context: Context, reminderId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val followUpIntent = buildPendingIntent(context, reminderId, isFollowUp = true)
@@ -79,6 +86,7 @@ object AlarmScheduler {
 
     fun rescheduleAll(context: Context) {
         val repo = ReminderRepository.getInstance(context)
+        val settings = SettingsRepository.getInstance(context).current()
         val now = System.currentTimeMillis()
         var overdueIndex = 0
 
@@ -104,7 +112,8 @@ object AlarmScheduler {
                         val priorDelay = EscalationEngine.nextFollowUpDelayMinutes(
                             stage = reminder.escalationStage,
                             urgency = reminder.urgency,
-                            followUpCount = (reminder.followUpCount - 1).coerceAtLeast(0)
+                            followUpCount = (reminder.followUpCount - 1).coerceAtLeast(0),
+                            calmFollowUpMinutes = settings.calmFollowUpMinutes
                         )
                         if (priorDelay == null) {
                             return@forEach

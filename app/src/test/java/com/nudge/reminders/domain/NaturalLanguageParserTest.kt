@@ -274,7 +274,8 @@ class NaturalLanguageParserTest {
         // Monday 10 AM: Monday 7am passed, so Wednesday 7am is soonest; title has no stray "and"
         val multiMonNow = NaturalLanguageParser.parse("Gym every Monday and Wednesday at 7am", fixedNow)
         assertEquals("Gym", multiMonNow.title)
-        assertEquals(RepeatRule.WEEKLY, multiMonNow.repeatRule)
+        assertEquals(RepeatRule.CUSTOM_DAYS, multiMonNow.repeatRule)
+        assertEquals(setOf(1, 3), multiMonNow.customDays)
         val wedDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(multiMonNow.triggerAtMillis), zone)
         assertEquals(DayOfWeek.WEDNESDAY, wedDt.dayOfWeek)
         assertEquals(23, wedDt.dayOfMonth)
@@ -284,6 +285,8 @@ class NaturalLanguageParserTest {
         val sunday = ZonedDateTime.of(2026, 12, 20, 10, 0, 0, 0, zone)
         val multiSunNow = NaturalLanguageParser.parse("Gym every Monday and Wednesday at 7am", sunday)
         assertEquals("Gym", multiSunNow.title)
+        assertEquals(RepeatRule.CUSTOM_DAYS, multiSunNow.repeatRule)
+        assertEquals(setOf(1, 3), multiSunNow.customDays)
         val monDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(multiSunNow.triggerAtMillis), zone)
         assertEquals(DayOfWeek.MONDAY, monDt.dayOfWeek)
         assertEquals(21, monDt.dayOfMonth)
@@ -304,5 +307,69 @@ class NaturalLanguageParserTest {
         assertEquals(1, scheduled.hour)
         assertEquals(30, scheduled.minute)
         assertEquals(ZoneOffset.ofHours(-5), scheduled.offset)
+    }
+
+    @Test
+    fun parsesMonthlyRecurrencePhrases() {
+        val monthly = NaturalLanguageParser.parse("Pay rent monthly at 9am", fixedNow)
+        assertEquals("Pay rent", monthly.title)
+        assertEquals(RepeatRule.MONTHLY, monthly.repeatRule)
+        assertEquals(emptySet<Int>(), monthly.customDays)
+        assertTrue(monthly.detectedHints.contains("Monthly"))
+        val monthlyDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(monthly.triggerAtMillis), zone)
+        // 9am passed at 10am -> tomorrow 9am
+        assertEquals(22, monthlyDt.dayOfMonth)
+        assertEquals(9, monthlyDt.hour)
+        assertEquals(0, monthlyDt.minute)
+
+        val everyMonth = NaturalLanguageParser.parse("Review budget every month at 6pm", fixedNow)
+        assertEquals("Review budget", everyMonth.title)
+        assertEquals(RepeatRule.MONTHLY, everyMonth.repeatRule)
+        assertTrue(everyMonth.detectedHints.contains("Monthly"))
+        val everyMonthDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(everyMonth.triggerAtMillis), zone)
+        assertEquals(21, everyMonthDt.dayOfMonth)
+        assertEquals(18, everyMonthDt.hour)
+    }
+
+    @Test
+    fun parsesAbbreviatedMultiDayCustomPatternsWithoutHijackingOrdinaryWords() {
+        val monWedFri = NaturalLanguageParser.parse("Yoga every Mon, Wed, Fri at 6pm", fixedNow)
+        assertEquals("Yoga", monWedFri.title)
+        assertEquals(RepeatRule.CUSTOM_DAYS, monWedFri.repeatRule)
+        assertEquals(setOf(1, 3, 5), monWedFri.customDays)
+        val monDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(monWedFri.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, monDt.dayOfWeek)
+        assertEquals(21, monDt.dayOfMonth)
+        assertEquals(18, monDt.hour)
+
+        val tueThu = NaturalLanguageParser.parse("Standup every Tue and Thu at 9:30am", fixedNow)
+        assertEquals("Standup", tueThu.title)
+        assertEquals(RepeatRule.CUSTOM_DAYS, tueThu.repeatRule)
+        assertEquals(setOf(2, 4), tueThu.customDays)
+        val tueDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(tueThu.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.TUESDAY, tueDt.dayOfWeek)
+        assertEquals(22, tueDt.dayOfMonth)
+        assertEquals(9, tueDt.hour)
+        assertEquals(30, tueDt.minute)
+
+        val singleAbbrev = NaturalLanguageParser.parse("Take out trash every Mon at 8pm", fixedNow)
+        assertEquals("Take out trash", singleAbbrev.title)
+        assertEquals(RepeatRule.WEEKLY, singleAbbrev.repeatRule)
+        assertEquals(emptySet<Int>(), singleAbbrev.customDays)
+
+        // Ordinary words "sun" / "SAT" outside "every ..." must not be misread as weekdays
+        val sunCream = NaturalLanguageParser.parse("Buy sun cream at 3pm", fixedNow)
+        assertEquals("Buy sun cream", sunCream.title)
+        assertEquals(RepeatRule.NONE, sunCream.repeatRule)
+        val sunCreamDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(sunCream.triggerAtMillis), zone)
+        assertEquals(21, sunCreamDt.dayOfMonth)
+        assertEquals(15, sunCreamDt.hour)
+
+        val satPrep = NaturalLanguageParser.parse("Take SAT prep at 4pm", fixedNow)
+        assertEquals("Take SAT prep", satPrep.title)
+        assertEquals(RepeatRule.NONE, satPrep.repeatRule)
+        val satPrepDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(satPrep.triggerAtMillis), zone)
+        assertEquals(21, satPrepDt.dayOfMonth)
+        assertEquals(16, satPrepDt.hour)
     }
 }

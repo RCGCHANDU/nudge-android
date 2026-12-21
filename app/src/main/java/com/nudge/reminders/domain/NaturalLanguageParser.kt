@@ -50,16 +50,19 @@ object NaturalLanguageParser {
     private val bare24HourRegex = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b(?![-\w])""")
 
     private val weekdayWordPattern = """(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"""
-    private val weekdayTokenRegex = Regex(weekdayWordPattern, RegexOption.IGNORE_CASE)
+    private val everyWeekdayWordPattern =
+        """(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tues|weds|thurs|thur|mon|tue|wed|thu|fri|sat|sun)"""
+    private val weekdayTokenRegex = Regex("""\b$everyWeekdayWordPattern\b""", RegexOption.IGNORE_CASE)
 
     private val every2HoursRegex = Regex("""\bevery\s+(?:2|two)\s*(?:hours?|hrs?|h)\b""", RegexOption.IGNORE_CASE)
     private val everyWeekdayRegex = Regex("""\bevery\s+weekday(?:s)?\b|\bweekdays\b""", RegexOption.IGNORE_CASE)
+    private val monthlyRegex = Regex("""\b(?:every\s+month|monthly)\b""", RegexOption.IGNORE_CASE)
     private val everyDayRegex = Regex(
         """\b(?:every\s+day|daily|every\s+morning|every\s+afternoon|every\s+evening|every\s+night)\b""",
         RegexOption.IGNORE_CASE
     )
     private val everySpecificDaysRegex = Regex(
-        """\bevery\s+($weekdayWordPattern(?:\s*(?:,\s*(?:and|&)|,|and|&)\s*$weekdayWordPattern)*)\b""",
+        """\bevery\s+($everyWeekdayWordPattern\b\.?(?:\s*(?:,\s*(?:\band\b|&)|,|/|\band\b|&)\s*$everyWeekdayWordPattern\b\.?)*)""",
         RegexOption.IGNORE_CASE
     )
     private val weeklyRegex = Regex("""\b(?:every\s+week|weekly)\b""", RegexOption.IGNORE_CASE)
@@ -120,7 +123,8 @@ object NaturalLanguageParser {
                 proofType = ProofType.NONE,
                 requiredSteps = 15,
                 repeatRule = RepeatRule.NONE,
-                detectedHints = emptyList()
+                detectedHints = emptyList(),
+                customDays = emptySet()
             )
         }
 
@@ -179,6 +183,7 @@ object NaturalLanguageParser {
         var recurrenceHintTime: LocalTime? = null
         var recurrencePartOfDay: PartOfDay? = null
         var recurrenceTargetDays: List<DayOfWeek> = emptyList()
+        var customDays: Set<Int> = emptySet()
 
         val specificDaysMatch = everySpecificDaysRegex.find(working)
         when {
@@ -192,14 +197,27 @@ object NaturalLanguageParser {
                 hints += "Weekdays"
                 working = working.replace(everyWeekdayRegex, " ")
             }
+            monthlyRegex.containsMatchIn(working) -> {
+                repeatRule = RepeatRule.MONTHLY
+                hints += "Monthly"
+                working = working.replace(monthlyRegex, " ")
+            }
             specificDaysMatch != null -> {
-                repeatRule = RepeatRule.WEEKLY
                 recurrenceTargetDays = weekdayTokenRegex
                     .findAll(specificDaysMatch.groupValues[1])
                     .mapNotNull { parseDayOfWeek(it.value) }
                     .distinct()
                     .toList()
-                hints += "Weekly"
+                if (recurrenceTargetDays.size > 1) {
+                    repeatRule = RepeatRule.CUSTOM_DAYS
+                    customDays = recurrenceTargetDays.map { it.value }.toSet()
+                    hints += recurrenceTargetDays
+                        .sortedBy { it.value }
+                        .joinToString(", ") { shortDayLabel(it) }
+                } else {
+                    repeatRule = RepeatRule.WEEKLY
+                    hints += "Weekly"
+                }
                 working = working.replaceRange(specificDaysMatch.range, " ")
             }
             everyDayRegex.containsMatchIn(working) -> {
@@ -450,11 +468,15 @@ object NaturalLanguageParser {
             }
         }
 
-        // Apply WEEKDAYS weekend-skip consistently to BOTH relative and absolute results.
+        // Apply WEEKDAYS / CUSTOM_DAYS day-alignment consistently to relative results too.
         if (repeatRule == RepeatRule.WEEKDAYS) {
             while (resolvedDateTime.dayOfWeek == DayOfWeek.SATURDAY ||
                 resolvedDateTime.dayOfWeek == DayOfWeek.SUNDAY
             ) {
+                resolvedDateTime = resolvedDateTime.plusDays(1)
+            }
+        } else if (repeatRule == RepeatRule.CUSTOM_DAYS && customDays.isNotEmpty() && targetDateTime != null) {
+            while (resolvedDateTime.dayOfWeek.value !in customDays) {
                 resolvedDateTime = resolvedDateTime.plusDays(1)
             }
         }
@@ -467,7 +489,8 @@ object NaturalLanguageParser {
             proofType = proofType,
             requiredSteps = requiredSteps,
             repeatRule = repeatRule,
-            detectedHints = hints
+            detectedHints = hints,
+            customDays = customDays
         )
     }
 
@@ -575,15 +598,25 @@ object NaturalLanguageParser {
         else -> null
     }
 
-    private fun parseDayOfWeek(word: String): DayOfWeek? = when (word.lowercase()) {
-        "monday" -> DayOfWeek.MONDAY
-        "tuesday" -> DayOfWeek.TUESDAY
-        "wednesday" -> DayOfWeek.WEDNESDAY
-        "thursday" -> DayOfWeek.THURSDAY
-        "friday" -> DayOfWeek.FRIDAY
-        "saturday" -> DayOfWeek.SATURDAY
-        "sunday" -> DayOfWeek.SUNDAY
+    private fun parseDayOfWeek(word: String): DayOfWeek? = when (word.lowercase().trimEnd('.')) {
+        "monday", "mon" -> DayOfWeek.MONDAY
+        "tuesday", "tues", "tue" -> DayOfWeek.TUESDAY
+        "wednesday", "weds", "wed" -> DayOfWeek.WEDNESDAY
+        "thursday", "thurs", "thur", "thu" -> DayOfWeek.THURSDAY
+        "friday", "fri" -> DayOfWeek.FRIDAY
+        "saturday", "sat" -> DayOfWeek.SATURDAY
+        "sunday", "sun" -> DayOfWeek.SUNDAY
         else -> null
+    }
+
+    private fun shortDayLabel(dow: DayOfWeek): String = when (dow) {
+        DayOfWeek.MONDAY -> "Mon"
+        DayOfWeek.TUESDAY -> "Tue"
+        DayOfWeek.WEDNESDAY -> "Wed"
+        DayOfWeek.THURSDAY -> "Thu"
+        DayOfWeek.FRIDAY -> "Fri"
+        DayOfWeek.SATURDAY -> "Sat"
+        DayOfWeek.SUNDAY -> "Sun"
     }
 
     private fun nextDefaultTime(now: ZonedDateTime): ZonedDateTime {

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Mic
@@ -42,9 +43,13 @@ import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Snooze
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -58,26 +63,32 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
@@ -85,6 +96,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.nudge.reminders.domain.EscalationEngine
+import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.RepeatRule
@@ -94,6 +106,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+
+private val STEP_COUNT_PRESETS = listOf(10, 15, 25, 50)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -109,6 +123,7 @@ fun HomeScreen(
     stepCount: Int,
     usingStepFallback: Boolean,
     resumeTick: Int = 0,
+    onOpenSettings: () -> Unit = {},
     onRequestNotifications: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenFullScreenIntentSettings: () -> Unit = {},
@@ -121,16 +136,20 @@ fun HomeScreen(
 ) {
     val reminders by viewModel.reminders.collectAsState()
     val selectedTab by viewModel.selectedTab.collectAsState()
+    val searchActive by viewModel.searchActive.collectAsState()
+    val searchQuery by viewModel.searchQuery.collectAsState()
     val inputText by viewModel.inputText.collectAsState()
     val parsedPreview by viewModel.parsedPreview.collectAsState()
     val detailReminderId by viewModel.detailReminderId.collectAsState()
     val proofReminderId by viewModel.proofReminderId.collectAsState()
     val pairingReminderId by viewModel.pairingReminderId.collectAsState()
-    val statusMessage by viewModel.statusMessage.collectAsState()
+    val statusNotice by viewModel.statusNotice.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var showDraftDateTimePicker by remember { mutableStateOf(false) }
+    var showClearDoneConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(resumeTick) {
         nowMillis = System.currentTimeMillis()
@@ -143,21 +162,33 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(statusMessage) {
-        val msg = statusMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.clearStatusMessage()
+    LaunchedEffect(statusNotice?.id) {
+        val notice = statusNotice ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = if (notice.undoAction != null) "Undo" else null,
+            duration = if (notice.undoAction != null) SnackbarDuration.Long else SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed && notice.undoAction != null) {
+            viewModel.performUndo(notice.undoAction)
+        }
+        viewModel.clearStatusNotice(notice.id)
     }
 
     val zoneId = ZoneId.systemDefault()
     val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-    val todayList = reminders.filter { r ->
+    val allTodayList = reminders.filter { r ->
         !r.isCompleted && !Instant.ofEpochMilli(r.triggerAtMillis).atZone(zoneId).toLocalDate().isAfter(today)
     }
-    val upcomingList = reminders.filter { r ->
+    val allUpcomingList = reminders.filter { r ->
         !r.isCompleted && Instant.ofEpochMilli(r.triggerAtMillis).atZone(zoneId).toLocalDate().isAfter(today)
     }
-    val doneList = reminders.filter { it.isCompleted }
+    val allDoneList = reminders.filter { it.isCompleted }
+
+    val trimmedQuery = searchQuery.trim()
+    val todayList = allTodayList.filterByQuery(trimmedQuery)
+    val upcomingList = allUpcomingList.filterByQuery(trimmedQuery)
+    val doneList = allDoneList.filterByQuery(trimmedQuery)
 
     val displayed = when (selectedTab) {
         ReminderTab.TODAY -> todayList
@@ -174,9 +205,12 @@ fun HomeScreen(
                 parsedPreview = parsedPreview,
                 nowMillis = nowMillis,
                 onTextChange = viewModel::onInputChanged,
+                onPickTimeClick = { showDraftDateTimePicker = true },
                 onCycleUrgency = viewModel::cycleDraftUrgency,
                 onCycleProof = viewModel::cycleDraftProof,
+                onCycleSteps = viewModel::cycleDraftSteps,
                 onCycleRepeat = viewModel::cycleDraftRepeat,
+                onToggleDraftCustomDay = viewModel::toggleDraftCustomDay,
                 onVoiceClick = onStartVoiceInput,
                 onAddClick = viewModel::addDraftReminder
             )
@@ -190,21 +224,82 @@ fun HomeScreen(
         ) {
             Spacer(Modifier.height(16.dp))
 
-            // Calm header
-            Text(
-                text = "Nudge",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                text = when {
-                    todayList.isEmpty() -> "Nothing pressing right now. Stay calm."
-                    todayList.size == 1 -> "1 gentle thing for today"
-                    else -> "${todayList.size} things for today"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            // Calm header with quiet Search & Settings actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Nudge",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = when {
+                            allTodayList.isEmpty() -> "Nothing pressing right now. Stay calm."
+                            allTodayList.size == 1 -> "1 gentle thing for today"
+                            else -> "${allTodayList.size} things for today"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = viewModel::toggleSearch) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = if (searchActive) "Close search" else "Search reminders",
+                        tint = if (searchActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (searchActive) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = viewModel::onSearchQueryChanged,
+                    placeholder = { Text("Search reminders & notes…") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                if (searchQuery.isNotEmpty()) {
+                                    viewModel.onSearchQueryChanged("")
+                                } else {
+                                    viewModel.closeSearch()
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear search",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             // Subtle permission helper banner only when needed
             if (!notificationsAllowed || !exactAlarmsAllowed || !fullScreenIntentAllowed) {
@@ -219,7 +314,7 @@ fun HomeScreen(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             // Filter row
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -237,11 +332,34 @@ fun HomeScreen(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            if (selectedTab == ReminderTab.DONE && doneList.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { showClearDoneConfirm = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Clear done",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(10.dp))
+            }
 
             if (displayed.isEmpty()) {
                 EmptyState(
                     tab = selectedTab,
+                    searchQuery = trimmedQuery,
+                    onClearSearch = { viewModel.onSearchQueryChanged("") },
                     onPickExample = viewModel::fillExample
                 )
             } else {
@@ -263,7 +381,47 @@ fun HomeScreen(
         }
     }
 
-    // Reminder Detail / Micro-Steps / NFC Pairing sheet
+    val currentDraftPreview = parsedPreview
+    if (showDraftDateTimePicker && currentDraftPreview != null) {
+        QuickDateTimePickerDialog(
+            initialMillis = currentDraftPreview.triggerAtMillis,
+            onConfirm = { millis ->
+                viewModel.setDraftTriggerTime(millis)
+                showDraftDateTimePicker = false
+            },
+            onDismiss = { showDraftDateTimePicker = false }
+        )
+    }
+
+    if (showClearDoneConfirm) {
+        val clearCount = allDoneList.size
+        AlertDialog(
+            onDismissRequest = { showClearDoneConfirm = false },
+            title = { Text("Clear completed reminders?") },
+            text = {
+                Text(
+                    "Remove $clearCount completed ${if (clearCount == 1) "reminder" else "reminders"} from your Done list. You can undo right after."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDoneConfirm = false
+                        viewModel.clearDone()
+                    }
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDoneConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Reminder Detail / Edit / Repeat / Micro-Steps / NFC Pairing sheet
     val detailReminder = detailReminderId?.let { id -> reminders.firstOrNull { it.id == id } }
     if (detailReminder != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -282,12 +440,22 @@ fun HomeScreen(
                     viewModel.closeDetail()
                     onTestReminderNow(detailReminder)
                 },
-                onSnooze = {
-                    viewModel.snoozeReminder(detailReminder.id, 10L)
+                onSnoozeMinutes = { mins ->
+                    viewModel.snoozeReminder(detailReminder.id, mins)
                     viewModel.closeDetail()
                 },
+                onSnoozeTomorrow = {
+                    viewModel.snoozeUntilTomorrow(detailReminder.id)
+                    viewModel.closeDetail()
+                },
+                onUpdateTitle = { viewModel.updateTitle(detailReminder.id, it) },
+                onUpdateNote = { viewModel.updateNote(detailReminder.id, it) },
+                onUpdateTriggerTime = { viewModel.updateTriggerTime(detailReminder.id, it) },
+                onUpdateRepeatRule = { viewModel.updateRepeatRule(detailReminder.id, it) },
+                onToggleCustomDay = { viewModel.toggleCustomDay(detailReminder.id, it) },
                 onUpdateUrgency = { viewModel.updateUrgency(detailReminder.id, it) },
                 onUpdateProof = { viewModel.updateProofType(detailReminder.id, it) },
+                onUpdateRequiredSteps = { viewModel.updateRequiredSteps(detailReminder.id, it) },
                 onToggleEscalation = { viewModel.toggleEscalation(detailReminder.id) },
                 onStartNfcPairing = { viewModel.startNfcPairing(detailReminder.id) },
                 onCancelNfcPairing = viewModel::cancelNfcPairing,
@@ -467,6 +635,16 @@ private fun ReminderCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
+                if (reminder.note.isNotBlank()) {
+                    Text(
+                        text = reminder.note,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -477,7 +655,10 @@ private fun ReminderCard(
                         isAlert = !reminder.isCompleted && reminder.triggerAtMillis < nowMillis
                     )
                     if (reminder.repeatRule != RepeatRule.NONE) {
-                        MiniTag(icon = Icons.Rounded.Repeat, text = reminder.repeatRule.label)
+                        MiniTag(
+                            icon = Icons.Rounded.Repeat,
+                            text = formatRepeatLabel(reminder.repeatRule, reminder.customDays)
+                        )
                     }
                     if (reminder.urgency == UrgencyLevel.URGENT && !reminder.isCompleted) {
                         MiniTag(
@@ -583,8 +764,34 @@ private fun MiniTag(
 @Composable
 private fun EmptyState(
     tab: ReminderTab,
+    searchQuery: String,
+    onClearSearch: () -> Unit,
     onPickExample: (String) -> Unit
 ) {
+    if (searchQuery.isNotEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "No matches in ${tab.label}",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Text(
+                text = "Nothing matched “$searchQuery”. Try another tab or clear your search.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = onClearSearch) {
+                Text("Clear search")
+            }
+        }
+        return
+    }
+
     val examples = listOf(
         "Take vitamin D every morning at 8am photo",
         "Stretch in 20 mins walk 15 steps",
@@ -651,12 +858,15 @@ private fun EmptyState(
 @Composable
 private fun QuickCaptureBar(
     text: String,
-    parsedPreview: com.nudge.reminders.model.ParsedReminder?,
+    parsedPreview: ParsedReminder?,
     nowMillis: Long,
     onTextChange: (String) -> Unit,
+    onPickTimeClick: () -> Unit,
     onCycleUrgency: () -> Unit,
     onCycleProof: () -> Unit,
+    onCycleSteps: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onToggleDraftCustomDay: (Int) -> Unit,
     onVoiceClick: () -> Unit,
     onAddClick: () -> Unit
 ) {
@@ -677,11 +887,18 @@ private fun QuickCaptureBar(
             if (parsedPreview != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    MiniTag(
-                        icon = Icons.Rounded.Schedule,
-                        text = formatTriggerTime(parsedPreview.triggerAtMillis, nowMillis)
+                    AssistChip(
+                        onClick = onPickTimeClick,
+                        label = { Text(formatTriggerTime(parsedPreview.triggerAtMillis, nowMillis)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     )
                     AssistChip(
                         onClick = onCycleUrgency,
@@ -700,14 +917,7 @@ private fun QuickCaptureBar(
                     )
                     AssistChip(
                         onClick = onCycleProof,
-                        label = {
-                            val label = if (parsedPreview.proofType == ProofType.STEPS) {
-                                "${parsedPreview.requiredSteps} steps"
-                            } else {
-                                parsedPreview.proofType.label
-                            }
-                            Text(label)
-                        },
+                        label = { Text(parsedPreview.proofType.label) },
                         leadingIcon = {
                             Icon(
                                 imageVector = proofIcon(parsedPreview.proofType),
@@ -716,9 +926,15 @@ private fun QuickCaptureBar(
                             )
                         }
                     )
+                    if (parsedPreview.proofType == ProofType.STEPS) {
+                        AssistChip(
+                            onClick = onCycleSteps,
+                            label = { Text("${parsedPreview.requiredSteps} steps") }
+                        )
+                    }
                     AssistChip(
                         onClick = onCycleRepeat,
-                        label = { Text(parsedPreview.repeatRule.label) },
+                        label = { Text(formatRepeatLabel(parsedPreview.repeatRule, parsedPreview.customDays)) },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Repeat,
@@ -726,6 +942,13 @@ private fun QuickCaptureBar(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
+                    )
+                }
+
+                if (parsedPreview.repeatRule == RepeatRule.CUSTOM_DAYS) {
+                    CustomDaysSelectorRow(
+                        selectedDays = parsedPreview.customDays,
+                        onToggleDay = onToggleDraftCustomDay
                     )
                 }
             }
@@ -791,9 +1014,16 @@ private fun ReminderDetailSheet(
     nfcSupported: Boolean,
     nfcEnabled: Boolean,
     onTestNow: () -> Unit,
-    onSnooze: () -> Unit,
+    onSnoozeMinutes: (Long) -> Unit,
+    onSnoozeTomorrow: () -> Unit,
+    onUpdateTitle: (String) -> Unit,
+    onUpdateNote: (String) -> Unit,
+    onUpdateTriggerTime: (Long) -> Unit,
+    onUpdateRepeatRule: (RepeatRule) -> Unit,
+    onToggleCustomDay: (Int) -> Unit,
     onUpdateUrgency: (UrgencyLevel) -> Unit,
     onUpdateProof: (ProofType) -> Unit,
+    onUpdateRequiredSteps: (Int) -> Unit,
     onToggleEscalation: () -> Unit,
     onStartNfcPairing: () -> Unit,
     onCancelNfcPairing: () -> Unit,
@@ -804,7 +1034,36 @@ private fun ReminderDetailSheet(
     onDeleteStep: (String) -> Unit,
     onDeleteReminder: () -> Unit
 ) {
+    var isEditingTitle by rememberSaveable(reminder.id) { mutableStateOf(false) }
+    var titleDraft by rememberSaveable(reminder.id) { mutableStateOf(reminder.title) }
+    var noteDraft by rememberSaveable(reminder.id) { mutableStateOf(reminder.note) }
+    var lastSyncedNote by remember(reminder.id) { mutableStateOf(reminder.note) }
     var newStepText by rememberSaveable(reminder.id) { mutableStateOf("") }
+    var showDateTimePicker by remember(reminder.id) { mutableStateOf(false) }
+
+    LaunchedEffect(reminder.title) {
+        if (!isEditingTitle) {
+            titleDraft = reminder.title
+        }
+    }
+
+    LaunchedEffect(reminder.note) {
+        if (noteDraft == lastSyncedNote) {
+            noteDraft = reminder.note
+        }
+        lastSyncedNote = reminder.note
+    }
+
+    val latestNoteDraft by rememberUpdatedState(noteDraft)
+    val latestSavedNote by rememberUpdatedState(reminder.note)
+    val latestOnUpdateNote by rememberUpdatedState(onUpdateNote)
+    DisposableEffect(reminder.id) {
+        onDispose {
+            if (latestNoteDraft.trim() != latestSavedNote) {
+                latestOnUpdateNote(latestNoteDraft)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -814,40 +1073,232 @@ private fun ReminderDetailSheet(
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text(
-            text = reminder.title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold
-        )
-        Text(
-            text = formatTriggerTime(reminder.triggerAtMillis, nowMillis) +
-                if (reminder.repeatRule != RepeatRule.NONE) " · ${reminder.repeatRule.label}" else "",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        if (!reminder.isCompleted) {
+        // Editable Title
+        if (isEditingTitle) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = titleDraft,
+                    onValueChange = { titleDraft = it },
+                    label = { Text("Reminder title") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (titleDraft.isNotBlank()) {
+                                onUpdateTitle(titleDraft)
+                                isEditingTitle = false
+                            }
+                        }
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = {
+                            titleDraft = reminder.title
+                            isEditingTitle = false
+                        }
+                    ) {
+                        Text("Cancel")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = {
+                            onUpdateTitle(titleDraft)
+                            isEditingTitle = false
+                        },
+                        enabled = titleDraft.isNotBlank()
+                    ) {
+                        Text("Save")
+                    }
+                }
+            }
+        } else {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        titleDraft = reminder.title
+                        isEditingTitle = true
+                    }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(onClick = onTestNow, modifier = Modifier.weight(1f)) {
+                Text(
+                    text = reminder.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Edit title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Editable Date & Time row
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { showDateTimePicker = true }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = formatTriggerTime(reminder.triggerAtMillis, nowMillis) +
+                        if (reminder.repeatRule != RepeatRule.NONE) {
+                            " · ${formatRepeatLabel(reminder.repeatRule, reminder.customDays)}"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "Edit",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        // Editable Note
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            OutlinedTextField(
+                value = noteDraft,
+                onValueChange = { noteDraft = it },
+                placeholder = { Text("Add a short note (optional)…") },
+                minLines = 1,
+                maxLines = 3,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (noteDraft.trim() != reminder.note) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = { onUpdateNote(noteDraft) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                    ) {
+                        Text("Save note")
+                    }
+                }
+            }
+        }
+
+        // Test & Flexible Snooze for active reminders
+        if (!reminder.isCompleted) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = onTestNow, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Test now")
                 }
-                OutlinedButton(onClick = onSnooze, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Snooze, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Snooze 10m")
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Snooze,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Snooze",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SnoozeOptionButton(
+                            label = "10m",
+                            onClick = { onSnoozeMinutes(10L) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SnoozeOptionButton(
+                            label = "30m",
+                            onClick = { onSnoozeMinutes(30L) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SnoozeOptionButton(
+                            label = "1h",
+                            onClick = { onSnoozeMinutes(60L) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SnoozeOptionButton(
+                            label = "Tomorrow",
+                            onClick = onSnoozeTomorrow,
+                            modifier = Modifier.weight(1.35f)
+                        )
+                    }
                 }
             }
         }
 
         HorizontalDivider()
 
+        // Repeat rule & Custom days
+        Text(
+            text = "Repeat",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            NudgeViewModel.ORDERED_REPEAT_RULES.forEach { rule ->
+                FilterChip(
+                    selected = reminder.repeatRule == rule,
+                    onClick = { onUpdateRepeatRule(rule) },
+                    label = { Text(rule.label) }
+                )
+            }
+        }
+
+        if (reminder.repeatRule == RepeatRule.CUSTOM_DAYS) {
+            CustomDaysSelectorRow(
+                selectedDays = reminder.customDays,
+                onToggleDay = onToggleCustomDay
+            )
+        }
+
         // Style & Proof
-        Text(text = "Alert style", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = "Alert style",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             UrgencyLevel.entries.forEach { level ->
                 FilterChip(
@@ -858,8 +1309,15 @@ private fun ReminderDetailSheet(
             }
         }
 
-        Text(text = "Proof to dismiss", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "Proof to dismiss",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
             ProofType.entries.forEach { type ->
                 FilterChip(
                     selected = reminder.proofType == type,
@@ -873,6 +1331,69 @@ private fun ReminderDetailSheet(
                         )
                     }
                 )
+            }
+        }
+
+        // Step count editor when STEPS proof is selected
+        if (reminder.proofType == ProofType.STEPS) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Step goal",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        STEP_COUNT_PRESETS.forEach { preset ->
+                            FilterChip(
+                                selected = reminder.requiredSteps == preset,
+                                onClick = { onUpdateRequiredSteps(preset) },
+                                label = { Text("$preset") }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(
+                            onClick = { onUpdateRequiredSteps((reminder.requiredSteps - 5).coerceAtLeast(5)) },
+                            enabled = reminder.requiredSteps > 5
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Remove,
+                                contentDescription = "Decrease steps by 5"
+                            )
+                        }
+                        Text(
+                            text = "${reminder.requiredSteps} steps",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        IconButton(
+                            onClick = { onUpdateRequiredSteps((reminder.requiredSteps + 5).coerceAtMost(500)) },
+                            enabled = reminder.requiredSteps < 500
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Increase steps by 5"
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1034,6 +1555,89 @@ private fun ReminderDetailSheet(
             Spacer(Modifier.width(6.dp))
             Text("Delete reminder", color = MaterialTheme.colorScheme.error)
         }
+    }
+
+    if (showDateTimePicker) {
+        QuickDateTimePickerDialog(
+            initialMillis = reminder.triggerAtMillis,
+            onConfirm = { millis ->
+                onUpdateTriggerTime(millis)
+                showDateTimePicker = false
+            },
+            onDismiss = { showDateTimePicker = false }
+        )
+    }
+}
+
+@Composable
+private fun SnoozeOptionButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedButton(
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+        modifier = modifier
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun CustomDaysSelectorRow(
+    selectedDays: Set<Int>,
+    onToggleDay: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        (1..7).forEach { isoDay ->
+            val selected = isoDay in selectedDays
+            val bg = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            }
+            val fg = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(bg)
+                    .semantics {
+                        contentDescription = "${isoDayFullName(isoDay)} ${if (selected) "selected" else "not selected"}"
+                    }
+                    .clickable { onToggleDay(isoDay) }
+            ) {
+                Text(
+                    text = isoDaySingleLetter(isoDay),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = fg
+                )
+            }
+        }
+    }
+}
+
+private fun List<Reminder>.filterByQuery(query: String): List<Reminder> {
+    if (query.isEmpty()) return this
+    return filter { r ->
+        r.title.contains(query, ignoreCase = true) ||
+            r.note.contains(query, ignoreCase = true)
     }
 }
 

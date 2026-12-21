@@ -1,6 +1,7 @@
 package com.nudge.reminders.domain
 
 import com.nudge.reminders.model.MicroStep
+import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.RepeatRule
@@ -246,5 +247,235 @@ class EscalationEngineTest {
 
         val invalid = Reminder(id = "c", title = "Test", triggerAtMillis = 0L, anchorHour = 25, anchorMinute = 0)
         assertNull(invalid.anchorLocalTime())
+    }
+
+    @Test
+    fun followUpDelayHonorsCustomCalmMinutesAndClampsBounds() {
+        assertEquals(10L, EscalationEngine.nextFollowUpDelayMinutes(0, UrgencyLevel.CALM, calmFollowUpMinutes = 10))
+        assertEquals(30L, EscalationEngine.nextFollowUpDelayMinutes(1, UrgencyLevel.CALM, calmFollowUpMinutes = 30))
+        assertEquals(5L, EscalationEngine.nextFollowUpDelayMinutes(0, UrgencyLevel.CALM, calmFollowUpMinutes = 1))
+        assertEquals(120L, EscalationEngine.nextFollowUpDelayMinutes(1, UrgencyLevel.CALM, calmFollowUpMinutes = 300))
+
+        // Urgent reminders stay at 5m regardless of calmFollowUpMinutes
+        assertEquals(5L, EscalationEngine.nextFollowUpDelayMinutes(0, UrgencyLevel.URGENT, calmFollowUpMinutes = 30))
+        assertEquals(5L, EscalationEngine.nextFollowUpDelayMinutes(1, UrgencyLevel.URGENT, calmFollowUpMinutes = 30))
+        assertEquals(
+            5L,
+            EscalationEngine.nextFollowUpDelayMinutes(2, UrgencyLevel.URGENT, followUpCount = 1, calmFollowUpMinutes = 30)
+        )
+        assertNull(
+            EscalationEngine.nextFollowUpDelayMinutes(2, UrgencyLevel.URGENT, followUpCount = 2, calmFollowUpMinutes = 30)
+        )
+    }
+
+    @Test
+    fun monthlyRecurrenceHandlesEndOfMonthLeapYearAndOverdueJumps() {
+        // Jan 31, 2026 -> Feb 28, 2026
+        val jan31 = ZonedDateTime.of(2026, 1, 31, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextFeb = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = jan31,
+            rule = RepeatRule.MONTHLY,
+            zoneId = zone,
+            nowMillis = jan31 + 60_000L,
+            anchorTime = LocalTime.of(9, 0)
+        )!!
+        val febDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nextFeb), zone)
+        assertEquals(2026, febDt.year)
+        assertEquals(2, febDt.monthValue)
+        assertEquals(28, febDt.dayOfMonth)
+        assertEquals(9, febDt.hour)
+        assertEquals(0, febDt.minute)
+
+        // Overdue Jan 31 reminder completed March 5 jumps to March 31 preserving original day-of-month
+        val march5 = ZonedDateTime.of(2026, 3, 5, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val overdueMar = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = jan31,
+            rule = RepeatRule.MONTHLY,
+            zoneId = zone,
+            nowMillis = march5,
+            anchorTime = LocalTime.of(9, 0)
+        )!!
+        val marDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(overdueMar), zone)
+        assertEquals(2026, marDt.year)
+        assertEquals(3, marDt.monthValue)
+        assertEquals(31, marDt.dayOfMonth)
+        assertEquals(9, marDt.hour)
+        assertEquals(0, marDt.minute)
+
+        // Leap year: Jan 31, 2028 -> Feb 29, 2028
+        val leapJan31 = ZonedDateTime.of(2028, 1, 31, 8, 30, 0, 0, zone).toInstant().toEpochMilli()
+        val leapFeb = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = leapJan31,
+            rule = RepeatRule.MONTHLY,
+            zoneId = zone,
+            nowMillis = leapJan31 + 60_000L,
+            anchorTime = LocalTime.of(8, 30)
+        )!!
+        val leapFebDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(leapFeb), zone)
+        assertEquals(2028, leapFebDt.year)
+        assertEquals(2, leapFebDt.monthValue)
+        assertEquals(29, leapFebDt.dayOfMonth)
+        assertEquals(8, leapFebDt.hour)
+        assertEquals(30, leapFebDt.minute)
+    }
+
+    @Test
+    fun customDaysRecurrenceAdvancesToNextSelectedDayAndFallsBackWhenEmpty() {
+        // Monday Dec 21, 2026 at 7:15 AM (snoozed from 7:00 AM anchor); custom days = Mon(1), Wed(3), Fri(5)
+        val monSnoozed = ZonedDateTime.of(2026, 12, 21, 7, 15, 0, 0, zone).toInstant().toEpochMilli()
+        val monDone = ZonedDateTime.of(2026, 12, 21, 7, 16, 0, 0, zone).toInstant().toEpochMilli()
+        val days = setOf(1, 3, 5)
+
+        val wedMillis = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = monSnoozed,
+            rule = RepeatRule.CUSTOM_DAYS,
+            zoneId = zone,
+            nowMillis = monDone,
+            anchorTime = LocalTime.of(7, 0),
+            customDays = days
+        )!!
+        val wedDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(wedMillis), zone)
+        assertEquals(DayOfWeek.WEDNESDAY, wedDt.dayOfWeek)
+        assertEquals(23, wedDt.dayOfMonth)
+        assertEquals(7, wedDt.hour)
+        assertEquals(0, wedDt.minute)
+
+        // Friday Dec 25 -> wraps to Monday Dec 28
+        val fri = ZonedDateTime.of(2026, 12, 25, 7, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextMonMillis = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = fri,
+            rule = RepeatRule.CUSTOM_DAYS,
+            zoneId = zone,
+            nowMillis = fri + 60_000L,
+            anchorTime = LocalTime.of(7, 0),
+            customDays = days
+        )!!
+        val nextMonDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nextMonMillis), zone)
+        assertEquals(DayOfWeek.MONDAY, nextMonDt.dayOfWeek)
+        assertEquals(28, nextMonDt.dayOfMonth)
+        assertEquals(7, nextMonDt.hour)
+
+        // Empty or invalid customDays falls back cleanly to DAILY
+        val fallbackDaily = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = monSnoozed,
+            rule = RepeatRule.CUSTOM_DAYS,
+            zoneId = zone,
+            nowMillis = monDone,
+            anchorTime = LocalTime.of(7, 0),
+            customDays = emptySet()
+        )!!
+        val tueDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(fallbackDaily), zone)
+        assertEquals(DayOfWeek.TUESDAY, tueDt.dayOfWeek)
+        assertEquals(22, tueDt.dayOfMonth)
+        assertEquals(7, tueDt.hour)
+        assertEquals(0, tueDt.minute)
+    }
+
+    @Test
+    fun quietHoursChecksOvernightDaytimeDisabledAndBoundaries() {
+        val disabled = NudgeSettings(
+            quietHoursEnabled = false,
+            quietStartHour = 22,
+            quietStartMinute = 0,
+            quietEndHour = 7,
+            quietEndMinute = 0
+        )
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 23, 0, 0, 0, zone), disabled))
+
+        val overnight = disabled.copy(quietHoursEnabled = true)
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 21, 59, 59, 0, zone), overnight))
+        assertTrue(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 22, 0, 0, 0, zone), overnight))
+        assertTrue(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 22, 0, 0, 0, 0, zone), overnight))
+        assertTrue(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 22, 6, 59, 59, 0, zone), overnight))
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 22, 7, 0, 0, 0, zone), overnight))
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 22, 12, 0, 0, 0, zone), overnight))
+
+        val daytime = NudgeSettings(
+            quietHoursEnabled = true,
+            quietStartHour = 13,
+            quietStartMinute = 0,
+            quietEndHour = 15,
+            quietEndMinute = 0
+        )
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 12, 59, 0, 0, zone), daytime))
+        assertTrue(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 13, 0, 0, 0, zone), daytime))
+        assertTrue(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 14, 59, 59, 0, zone), daytime))
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 15, 0, 0, 0, zone), daytime))
+
+        val zeroLength = NudgeSettings(
+            quietHoursEnabled = true,
+            quietStartHour = 22,
+            quietStartMinute = 0,
+            quietEndHour = 22,
+            quietEndMinute = 0
+        )
+        assertFalse(EscalationEngine.isInQuietHours(ZonedDateTime.of(2026, 12, 21, 22, 0, 0, 0, zone), zeroLength))
+    }
+
+    @Test
+    fun nextQuietHoursEndMillisReturnsNextStrictlyFutureEndInstant() {
+        val overnight = NudgeSettings(
+            quietHoursEnabled = true,
+            quietStartHour = 22,
+            quietStartMinute = 0,
+            quietEndHour = 7,
+            quietEndMinute = 0
+        )
+
+        // Late evening Dec 21 -> next morning Dec 22 07:00
+        val lateNight = ZonedDateTime.of(2026, 12, 21, 23, 15, 0, 0, zone)
+        val endFromNight = ZonedDateTime.ofInstant(
+            Instant.ofEpochMilli(EscalationEngine.nextQuietHoursEndMillis(lateNight, overnight)),
+            zone
+        )
+        assertEquals(22, endFromNight.dayOfMonth)
+        assertEquals(7, endFromNight.hour)
+        assertEquals(0, endFromNight.minute)
+
+        // Early morning Dec 22 02:30 -> same morning Dec 22 07:00
+        val earlyMorning = ZonedDateTime.of(2026, 12, 22, 2, 30, 0, 0, zone)
+        val endFromEarly = ZonedDateTime.ofInstant(
+            Instant.ofEpochMilli(EscalationEngine.nextQuietHoursEndMillis(earlyMorning, overnight)),
+            zone
+        )
+        assertEquals(22, endFromEarly.dayOfMonth)
+        assertEquals(7, endFromEarly.hour)
+        assertEquals(0, endFromEarly.minute)
+
+        // Exact boundary 07:00 -> strictly after now -> next day Dec 23 07:00
+        val exactEnd = ZonedDateTime.of(2026, 12, 22, 7, 0, 0, 0, zone)
+        val endFromExact = ZonedDateTime.ofInstant(
+            Instant.ofEpochMilli(EscalationEngine.nextQuietHoursEndMillis(exactEnd, overnight)),
+            zone
+        )
+        assertEquals(23, endFromExact.dayOfMonth)
+        assertEquals(7, endFromExact.hour)
+        assertEquals(0, endFromExact.minute)
+    }
+
+    @Test
+    fun tomorrowMorningMillisUsesNextDayAndPreservesZone() {
+        val ny = ZoneId.of("America/New_York")
+        val newYearsEve = ZonedDateTime.of(2026, 12, 31, 21, 45, 0, 0, ny)
+
+        val defaultTomorrow = ZonedDateTime.ofInstant(
+            Instant.ofEpochMilli(EscalationEngine.tomorrowMorningMillis(newYearsEve)),
+            ny
+        )
+        assertEquals(2027, defaultTomorrow.year)
+        assertEquals(1, defaultTomorrow.monthValue)
+        assertEquals(1, defaultTomorrow.dayOfMonth)
+        assertEquals(9, defaultTomorrow.hour)
+        assertEquals(0, defaultTomorrow.minute)
+
+        val customTomorrow = ZonedDateTime.ofInstant(
+            Instant.ofEpochMilli(EscalationEngine.tomorrowMorningMillis(newYearsEve, hour = 7, minute = 30)),
+            ny
+        )
+        assertEquals(2027, customTomorrow.year)
+        assertEquals(1, customTomorrow.monthValue)
+        assertEquals(1, customTomorrow.dayOfMonth)
+        assertEquals(7, customTomorrow.hour)
+        assertEquals(30, customTomorrow.minute)
     }
 }

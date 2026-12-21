@@ -9,8 +9,11 @@ import androidx.core.app.NotificationCompat
 import com.nudge.reminders.AlarmAlertActivity
 import com.nudge.reminders.MainActivity
 import com.nudge.reminders.data.ReminderRepository
+import com.nudge.reminders.data.SettingsRepository
 import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.ProofType
+import com.nudge.reminders.model.UrgencyLevel
+import java.time.ZonedDateTime
 
 class AlarmReceiver : BroadcastReceiver() {
 
@@ -24,12 +27,18 @@ class AlarmReceiver : BroadcastReceiver() {
         if (existing.isCompleted) return
         if (isFollowUp && !existing.escalationEnabled) return
 
+        val settings = SettingsRepository.getInstance(context).current()
+        val now = ZonedDateTime.now()
+        val inQuietHours = EscalationEngine.isInQuietHours(now, settings)
+
         val reminder = repo.update(reminderId) { current ->
             if (current.isCompleted || (isFollowUp && !current.escalationEnabled)) {
                 return@update current
             }
+            val suppress = inQuietHours && current.urgency != UrgencyLevel.URGENT
             val effectiveStage = if (isFollowUp) {
-                EscalationEngine.nextStage(current.escalationStage)
+                if (suppress) current.escalationStage
+                else EscalationEngine.nextStage(current.escalationStage)
             } else {
                 maxOf(
                     current.escalationStage,
@@ -45,14 +54,21 @@ class AlarmReceiver : BroadcastReceiver() {
         if (reminder.isCompleted) return
         if (isFollowUp && !reminder.escalationEnabled) return
 
-        val useFullScreen = EscalationEngine.shouldLaunchFullScreen(
-            stage = reminder.escalationStage,
-            urgency = reminder.urgency,
-            proofType = reminder.proofType
-        )
+        val suppressForQuietHours = inQuietHours && reminder.urgency != UrgencyLevel.URGENT
+
+        val useFullScreen = if (suppressForQuietHours) {
+            false
+        } else {
+            EscalationEngine.shouldLaunchFullScreen(
+                stage = reminder.escalationStage,
+                urgency = reminder.urgency,
+                proofType = reminder.proofType
+            )
+        }
         val canFullScreen = AlarmScheduler.canUseFullScreenIntent(context)
 
         val channelId = when {
+            suppressForQuietHours -> NotificationChannels.CHANNEL_CALM
             useFullScreen && canFullScreen -> NotificationChannels.CHANNEL_URGENT
             useFullScreen -> NotificationChannels.CHANNEL_URGENT_FALLBACK
             reminder.escalationStage >= EscalationEngine.STAGE_FOLLOW_UP -> NotificationChannels.CHANNEL_FOLLOWUP
@@ -128,6 +144,12 @@ class AlarmReceiver : BroadcastReceiver() {
 
         val bodyText = buildString {
             when {
+                suppressForQuietHours ->
+                    if (reminder.escalationEnabled) {
+                        append("Quiet hours active — will follow up in the morning")
+                    } else {
+                        append("Quiet hours active — whenever you're ready")
+                    }
                 useFullScreen && reminder.proofType != ProofType.NONE ->
                     append("Needs ${reminder.proofType.label.lowercase()} proof to dismiss")
                 useFullScreen ->
@@ -141,27 +163,41 @@ class AlarmReceiver : BroadcastReceiver() {
                 append(" · Snoozed ${reminder.snoozeCount}×")
             }
         }
+        val bigText = if (reminder.note.isNotBlank()) {
+            "$bodyText\n${reminder.note.trim()}"
+        } else {
+            bodyText
+        }
 
         val doneLabel = if (reminder.proofType != ProofType.NONE) "Prove & done" else "Done"
+        val snoozeMinutes = settings.defaultSnoozeMinutes.coerceAtLeast(1)
+        val snoozeLabel = "Snooze ${snoozeMinutes}m"
         val contentPendingIntent = if (useFullScreen) alertPendingIntent else quietContentPendingIntent
 
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(reminder.title)
             .setContentText(bodyText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setContentIntent(contentPendingIntent)
             .setAutoCancel(reminder.proofType == ProofType.NONE && !useFullScreen)
             .setOngoing(useFullScreen)
             .setCategory(if (useFullScreen) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
             .setPriority(
-                if (useFullScreen) NotificationCompat.PRIORITY_MAX
-                else if (reminder.escalationStage >= 1) NotificationCompat.PRIORITY_HIGH
-                else NotificationCompat.PRIORITY_DEFAULT
+                when {
+                    suppressForQuietHours -> NotificationCompat.PRIORITY_LOW
+                    useFullScreen -> NotificationCompat.PRIORITY_MAX
+                    reminder.escalationStage >= 1 -> NotificationCompat.PRIORITY_HIGH
+                    else -> NotificationCompat.PRIORITY_DEFAULT
+                }
             )
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(0, doneLabel, donePendingIntent)
-            .addAction(0, "Snooze 10m", snoozePendingIntent)
+            .addAction(0, snoozeLabel, snoozePendingIntent)
+
+        if (suppressForQuietHours) {
+            builder.setSilent(true)
+        }
 
         if (reminder.escalationStage >= EscalationEngine.STAGE_FOLLOW_UP || reminder.snoozeCount >= 1) {
             builder.addAction(0, "Break it down", breakdownPendingIntent)
@@ -183,9 +219,18 @@ class AlarmReceiver : BroadcastReceiver() {
             val nextDelay = EscalationEngine.nextFollowUpDelayMinutes(
                 stage = reminder.escalationStage,
                 urgency = reminder.urgency,
-                followUpCount = reminder.followUpCount
+                followUpCount = reminder.followUpCount,
+                calmFollowUpMinutes = settings.calmFollowUpMinutes
             )
-            if (nextDelay != null) {
+            if (suppressForQuietHours) {
+                if (nextDelay != null) {
+                    val latest = repo.getById(reminder.id)
+                    if (latest != null && !latest.isCompleted && latest.escalationEnabled) {
+                        val morningMillis = EscalationEngine.nextQuietHoursEndMillis(now, settings)
+                        AlarmScheduler.scheduleFollowUpAt(context, latest, morningMillis)
+                    }
+                }
+            } else if (nextDelay != null) {
                 val updated = repo.update(reminder.id) { current ->
                     if (current.isCompleted || !current.escalationEnabled) {
                         current

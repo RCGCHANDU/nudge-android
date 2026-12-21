@@ -33,7 +33,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,8 +49,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Snooze
 import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +60,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -72,7 +76,10 @@ import androidx.core.content.FileProvider
 import com.nudge.reminders.alarm.AlarmScheduler
 import com.nudge.reminders.alarm.NotificationChannels
 import com.nudge.reminders.data.ReminderRepository
+import com.nudge.reminders.data.SettingsRepository
+import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.domain.StepBreakdownHelper
+import com.nudge.reminders.model.AlarmSoundMode
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.proof.NfcHelper
@@ -85,6 +92,7 @@ import java.io.File
 class AlarmAlertActivity : ComponentActivity() {
 
     private lateinit var repo: ReminderRepository
+    private lateinit var settingsRepo: SettingsRepository
     private var stepTracker: StepTracker? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -113,6 +121,7 @@ class AlarmAlertActivity : ComponentActivity() {
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var volumeStep = 0
+    private var activeSoundMode: AlarmSoundMode = AlarmSoundMode.ALARM
 
     private val nfcStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -168,7 +177,14 @@ class AlarmAlertActivity : ComponentActivity() {
             val player = mediaPlayer ?: return
             if (isMuted) return
             volumeStep += 1
-            val fraction = (volumeStep / 12f).coerceIn(0.08f, 0.90f)
+            val fraction = when (activeSoundMode) {
+                AlarmSoundMode.ALARM -> (volumeStep / 12f).coerceIn(0.08f, 0.90f)
+                AlarmSoundMode.GENTLE -> {
+                    val progress = ((volumeStep - 1).coerceIn(0, 11)) / 11f
+                    (0.05f + progress * (0.45f - 0.05f)).coerceIn(0.05f, 0.45f)
+                }
+                AlarmSoundMode.VIBRATE_ONLY -> return
+            }
             try {
                 player.setVolume(fraction, fraction)
             } catch (_: Exception) {
@@ -194,6 +210,7 @@ class AlarmAlertActivity : ComponentActivity() {
         NotificationChannels.ensureCreated(this)
 
         repo = ReminderRepository.getInstance(this)
+        settingsRepo = SettingsRepository.getInstance(this)
 
         if (savedInstanceState != null) {
             pendingPhotoPath = savedInstanceState.getString(KEY_PENDING_PHOTO_PATH)
@@ -240,6 +257,7 @@ class AlarmAlertActivity : ComponentActivity() {
         setContent {
             NudgeTheme {
                 val allReminders by repo.reminders.collectAsState()
+                val settings by settingsRepo.settings.collectAsState()
                 val activeSnapshot = reminderState
                 val liveReminder = if (isTestMode) {
                     activeSnapshot
@@ -331,6 +349,23 @@ class AlarmAlertActivity : ComponentActivity() {
                             style = MaterialTheme.typography.headlineMedium,
                             textAlign = TextAlign.Center
                         )
+                        if (reminder.note.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = reminder.note.trim(),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
                         if (reminder.snoozeCount > 0) {
                             Text(
                                 text = "Snoozed ${reminder.snoozeCount}× — starting small helps",
@@ -341,14 +376,19 @@ class AlarmAlertActivity : ComponentActivity() {
                         }
 
                         if (shouldRing && !isMuted) {
+                            val isVibrateOnly = settings.alarmSoundMode == AlarmSoundMode.VIBRATE_ONLY
                             TextButton(onClick = { muteAlarm() }) {
                                 Icon(
-                                    Icons.Rounded.VolumeOff,
+                                    imageVector = if (isVibrateOnly) {
+                                        Icons.Rounded.NotificationsOff
+                                    } else {
+                                        Icons.Rounded.VolumeOff
+                                    },
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("Mute sound while I finish")
+                                Text(if (isVibrateOnly) "Stop vibration" else "Mute sound while I finish")
                             }
                         }
 
@@ -421,23 +461,11 @@ class AlarmAlertActivity : ComponentActivity() {
                             }
                         )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            OutlinedButton(
-                                onClick = { snoozeAndFinish(reminder.id, 10L) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Snooze,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Snooze 10 minutes")
-                            }
-                        }
+                        FlexibleSnoozeSection(
+                            defaultSnoozeMinutes = settings.defaultSnoozeMinutes,
+                            onSnoozeMinutes = { minutes -> snoozeAndFinish(reminder.id, minutes) },
+                            onSnoozeTomorrow = { snoozeUntilTomorrowAndFinish(reminder.id) }
+                        )
                     }
                 }
             }
@@ -622,36 +650,49 @@ class AlarmAlertActivity : ComponentActivity() {
         stopAlarmMedia()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        var player: MediaPlayer? = null
-        try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            if (uri != null) {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                requestAlarmAudioFocus(attrs)
-                player = MediaPlayer().apply {
-                    setAudioAttributes(attrs)
-                    setDataSource(this@AlarmAlertActivity, uri)
-                    isLooping = true
-                    setVolume(0.08f, 0.08f)
-                    prepare()
-                    start()
-                }
-                mediaPlayer = player
-                volumeStep = 1
-                handler.postDelayed(volumeRampRunnable, 1_000L)
-            }
-        } catch (_: Exception) {
+        val soundMode = settingsRepo.current().alarmSoundMode
+        activeSoundMode = soundMode
+
+        if (soundMode != AlarmSoundMode.VIBRATE_ONLY) {
+            var player: MediaPlayer? = null
             try {
-                player?.release()
+                val uri = when (soundMode) {
+                    AlarmSoundMode.ALARM ->
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    AlarmSoundMode.GENTLE ->
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    AlarmSoundMode.VIBRATE_ONLY -> null
+                }
+                if (uri != null) {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    requestAlarmAudioFocus(attrs)
+                    val initialVolume = if (soundMode == AlarmSoundMode.GENTLE) 0.05f else 0.08f
+                    player = MediaPlayer().apply {
+                        setAudioAttributes(attrs)
+                        setDataSource(this@AlarmAlertActivity, uri)
+                        isLooping = true
+                        setVolume(initialVolume, initialVolume)
+                        prepare()
+                        start()
+                    }
+                    mediaPlayer = player
+                    volumeStep = 1
+                    handler.postDelayed(volumeRampRunnable, 1_000L)
+                }
             } catch (_: Exception) {
-                // Ignore release errors.
+                try {
+                    player?.release()
+                } catch (_: Exception) {
+                    // Ignore release errors.
+                }
+                mediaPlayer = null
+                abandonAlarmAudioFocus()
             }
-            mediaPlayer = null
-            abandonAlarmAudioFocus()
         }
 
         vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -662,7 +703,11 @@ class AlarmAlertActivity : ComponentActivity() {
             getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
         }
         try {
-            val pattern = longArrayOf(0, 350, 450, 350, 800)
+            val pattern = if (soundMode == AlarmSoundMode.GENTLE) {
+                longArrayOf(0, 180, 300, 180, 1000)
+            } else {
+                longArrayOf(0, 350, 450, 350, 800)
+            }
             val effect = VibrationEffect.createWaveform(pattern, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val vibrationAttrs = VibrationAttributes.Builder()
@@ -875,9 +920,10 @@ class AlarmAlertActivity : ComponentActivity() {
         cleanupProofFiles()
 
         if (isTestMode) {
+            val label = if (minutes == 60L) "1h" else "${minutes}m"
             Toast.makeText(
                 this,
-                "Test preview snoozed (${minutes}m) — real reminder unchanged",
+                "Test preview snoozed ($label) — real reminder unchanged",
                 Toast.LENGTH_SHORT
             ).show()
             finish()
@@ -886,6 +932,32 @@ class AlarmAlertActivity : ComponentActivity() {
 
         AlarmScheduler.cancel(this, reminderId)
         val updated = repo.recordSnooze(reminderId, minutes)
+        if (updated != null) {
+            AlarmScheduler.schedule(this, updated)
+        }
+        finish()
+    }
+
+    private fun snoozeUntilTomorrowAndFinish(reminderId: String) {
+        if (hasFinishedAction) return
+        hasFinishedAction = true
+        stopAlarmMedia()
+        stepTracker?.stop()
+        cleanupProofFiles()
+
+        if (isTestMode) {
+            Toast.makeText(
+                this,
+                "Test preview snoozed until tomorrow 9:00 AM — real reminder unchanged",
+                Toast.LENGTH_SHORT
+            ).show()
+            finish()
+            return
+        }
+
+        val targetMillis = EscalationEngine.tomorrowMorningMillis()
+        AlarmScheduler.cancel(this, reminderId)
+        val updated = repo.recordSnoozeUntil(reminderId, targetMillis)
         if (updated != null) {
             AlarmScheduler.schedule(this, updated)
         }
@@ -904,5 +976,56 @@ class AlarmAlertActivity : ComponentActivity() {
         private const val KEY_IS_AUTO_SILENCED = "key_is_auto_silenced"
         private const val KEY_REQUESTED_ACTIVITY_RECOGNITION = "key_requested_activity_recognition"
         private const val KEY_NFC_MISMATCH = "key_nfc_mismatch"
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FlexibleSnoozeSection(
+    defaultSnoozeMinutes: Int,
+    onSnoozeMinutes: (Long) -> Unit,
+    onSnoozeTomorrow: () -> Unit
+) {
+    val safeDefault = defaultSnoozeMinutes.coerceAtLeast(1)
+    val quickPresets = listOf(
+        10 to "10m",
+        30 to "30m",
+        60 to "1h"
+    ).filter { (minutes, _) -> minutes != safeDefault }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(
+            onClick = { onSnoozeMinutes(safeDefault.toLong()) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(
+                Icons.Rounded.Snooze,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Snooze ${safeDefault}m")
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            quickPresets.forEach { (minutes, label) ->
+                AssistChip(
+                    onClick = { onSnoozeMinutes(minutes.toLong()) },
+                    label = { Text(label) }
+                )
+            }
+            AssistChip(
+                onClick = onSnoozeTomorrow,
+                label = { Text("Tomorrow") }
+            )
+        }
     }
 }

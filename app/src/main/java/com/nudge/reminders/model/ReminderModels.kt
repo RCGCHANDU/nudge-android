@@ -19,8 +19,27 @@ enum class RepeatRule(val label: String) {
     DAILY("Daily"),
     WEEKDAYS("Weekdays"),
     WEEKLY("Weekly"),
+    MONTHLY("Monthly"),
+    CUSTOM_DAYS("Custom days"),
     HOURLY_2("Every 2h")
 }
+
+enum class AlarmSoundMode(val label: String) {
+    ALARM("Alarm"),
+    GENTLE("Gentle chime"),
+    VIBRATE_ONLY("Vibrate only")
+}
+
+data class NudgeSettings(
+    val quietHoursEnabled: Boolean = false,
+    val quietStartHour: Int = 22,
+    val quietStartMinute: Int = 0,
+    val quietEndHour: Int = 7,
+    val quietEndMinute: Int = 0,
+    val defaultSnoozeMinutes: Int = 10,
+    val calmFollowUpMinutes: Int = 15,
+    val alarmSoundMode: AlarmSoundMode = AlarmSoundMode.ALARM
+)
 
 data class MicroStep(
     val id: String,
@@ -47,7 +66,9 @@ data class Reminder(
     val createdAtMillis: Long = System.currentTimeMillis(),
     val anchorHour: Int? = null,
     val anchorMinute: Int? = null,
-    val followUpCount: Int = 0
+    val followUpCount: Int = 0,
+    val note: String = "",
+    val customDays: Set<Int> = emptySet()
 ) {
     fun anchorLocalTime(): LocalTime? {
         val h = anchorHour ?: return null
@@ -63,5 +84,6 @@ data class ParsedReminder(
     val proofType: ProofType,
     val requiredSteps: Int,
     val repeatRule: RepeatRule,
-    val detectedHints: List<String>
+    val detectedHints: List<String>,
+    val customDays: Set<Int> = emptySet()
 )

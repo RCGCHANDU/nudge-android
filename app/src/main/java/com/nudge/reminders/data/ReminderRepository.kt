@@ -132,7 +132,8 @@ class ReminderRepository private constructor(context: Context) {
                 currentTriggerMillis = current.triggerAtMillis,
                 rule = current.repeatRule,
                 nowMillis = now,
-                anchorTime = anchored.anchorLocalTime()
+                anchorTime = anchored.anchorLocalTime(),
+                customDays = current.customDays
             )
             val nextReminder = if (nextTrigger != null) {
                 val nextDt = ZonedDateTime.ofInstant(
@@ -193,6 +194,7 @@ class ReminderRepository private constructor(context: Context) {
                     completedAtMillis = null,
                     triggerAtMillis = newTrigger,
                     repeatRule = if (hasActiveRecurringSibling) RepeatRule.NONE else current.repeatRule,
+                    customDays = if (hasActiveRecurringSibling) emptySet() else current.customDays,
                     escalationStage = 0,
                     snoozeCount = 0,
                     followUpCount = 0,
@@ -207,6 +209,11 @@ class ReminderRepository private constructor(context: Context) {
     }
 
     fun recordSnooze(id: String, snoozeMinutes: Long = 10L): Reminder? {
+        val targetTriggerAtMillis = System.currentTimeMillis() + snoozeMinutes.coerceAtLeast(1L) * 60_000L
+        return recordSnoozeUntil(id, targetTriggerAtMillis)
+    }
+
+    fun recordSnoozeUntil(id: String, targetTriggerAtMillis: Long): Reminder? {
         ensureMigratedIfUnlocked()
         synchronized(lock) {
             val current = _reminders.value.firstOrNull { it.id == id } ?: return null
@@ -226,8 +233,9 @@ class ReminderRepository private constructor(context: Context) {
                 current.escalationStage
             }
 
+            val safeTarget = maxOf(targetTriggerAtMillis, System.currentTimeMillis() + 1_000L)
             val updated = anchored.copy(
-                triggerAtMillis = System.currentTimeMillis() + snoozeMinutes.coerceAtLeast(1L) * 60_000L,
+                triggerAtMillis = safeTarget,
                 snoozeCount = newSnoozeCount,
                 escalationStage = nextStage,
                 followUpCount = 0
@@ -236,6 +244,81 @@ class ReminderRepository private constructor(context: Context) {
             commitLocked(list)
             return updated
         }
+    }
+
+    fun clearCompleted(): List<Reminder> {
+        ensureMigratedIfUnlocked()
+        synchronized(lock) {
+            val (completed, active) = _reminders.value.partition { it.isCompleted }
+            if (completed.isEmpty()) return emptyList()
+            commitLocked(sortReminders(active))
+            return completed
+        }
+    }
+
+    fun restoreMany(items: List<Reminder>) {
+        if (items.isEmpty()) return
+        ensureMigratedIfUnlocked()
+        synchronized(lock) {
+            val byId = LinkedHashMap<String, Reminder>()
+            _reminders.value.forEach { byId[it.id] = it }
+            items.forEach { item ->
+                val existing = byId[item.id]
+                byId[item.id] = withAnchorPopulated(item, existing = existing)
+            }
+            commitLocked(sortReminders(byId.values.toList()))
+        }
+    }
+
+    fun exportJson(): String {
+        ensureMigratedIfUnlocked()
+        val snapshot = synchronized(lock) { _reminders.value.toList() }
+        val array = JSONArray()
+        snapshot.forEach { array.put(toJson(it)) }
+        return array.toString(2)
+    }
+
+    fun importJson(rawJson: String): Int {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return -1
+        val validById = try {
+            val array = JSONArray(trimmed)
+            val parsed = LinkedHashMap<String, Reminder>()
+            for (i in 0 until array.length()) {
+                try {
+                    val obj = array.getJSONObject(i)
+                    if (obj.isNull("id") || obj.isNull("title") || obj.isNull("triggerAtMillis")) {
+                        continue
+                    }
+                    val reminder = fromJson(obj)
+                    if (reminder.id.isNotBlank() &&
+                        reminder.title.isNotBlank() &&
+                        reminder.triggerAtMillis > 0L
+                    ) {
+                        parsed[reminder.id] = reminder
+                    }
+                } catch (_: Exception) {
+                    // Isolate malformed entry while importing remaining valid reminders.
+                }
+            }
+            parsed
+        } catch (_: Exception) {
+            return -1
+        }
+
+        if (validById.isEmpty()) return -1
+
+        ensureMigratedIfUnlocked()
+        synchronized(lock) {
+            val byId = LinkedHashMap<String, Reminder>()
+            _reminders.value.forEach { byId[it.id] = it }
+            validById.values.forEach { item ->
+                val existing = byId[item.id]
+                byId[item.id] = withAnchorPopulated(item, existing = existing)
+            }
+            commitLocked(sortReminders(byId.values.toList()))
+        }
+        return validById.size
     }
 
     fun setEscalationStage(id: String, stage: Int): Reminder? {
@@ -465,6 +548,10 @@ class ReminderRepository private constructor(context: Context) {
         if (r.anchorHour != null) put("anchorHour", r.anchorHour) else put("anchorHour", JSONObject.NULL)
         if (r.anchorMinute != null) put("anchorMinute", r.anchorMinute) else put("anchorMinute", JSONObject.NULL)
         put("followUpCount", r.followUpCount)
+        put("note", r.note)
+        val customDaysArray = JSONArray()
+        r.customDays.filter { it in 1..7 }.sorted().forEach { customDaysArray.put(it) }
+        put("customDays", customDaysArray)
         val stepsArray = JSONArray()
         r.microSteps.forEach { step ->
             stepsArray.put(
@@ -505,6 +592,16 @@ class ReminderRepository private constructor(context: Context) {
             val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAtMillis), ZoneId.systemDefault())
             dt.hour to dt.minute
         }
+        val customDaysArray = o.optJSONArray("customDays")
+        val customDays = buildSet {
+            if (customDaysArray != null) {
+                for (i in 0 until customDaysArray.length()) {
+                    val day = customDaysArray.optInt(i, -1)
+                    if (day in 1..7) add(day)
+                }
+            }
+        }
+        val note = if (o.isNull("note")) "" else o.optString("note", "")
         return Reminder(
             id = o.getString("id"),
             title = o.getString("title"),
@@ -524,7 +621,9 @@ class ReminderRepository private constructor(context: Context) {
             createdAtMillis = o.optLong("createdAtMillis", System.currentTimeMillis()),
             anchorHour = anchorHour,
             anchorMinute = anchorMinute,
-            followUpCount = o.optInt("followUpCount", 0).coerceAtLeast(0)
+            followUpCount = o.optInt("followUpCount", 0).coerceAtLeast(0),
+            note = note,
+            customDays = customDays
         )
     }
 

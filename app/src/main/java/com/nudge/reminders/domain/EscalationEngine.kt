@@ -1,5 +1,6 @@
 package com.nudge.reminders.domain
 
+import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.RepeatRule
@@ -9,6 +10,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
@@ -36,16 +38,21 @@ object EscalationEngine {
 
     /**
      * Returns the delay in minutes for the next follow-up, or null when follow-ups should stop.
-     * - Stage 0/1: 15m for calm, 5m for urgent.
+     * - Stage 0/1: calmFollowUpMinutes (clamped 5..120) for calm, 5m for urgent.
      * - Stage 2 (urgent / escalated full-screen alerts): 5m while followUpCount < MAX_STAGE_2_FOLLOW_UPS,
      *   then capped at null so it cannot ring forever.
      */
     fun nextFollowUpDelayMinutes(
         stage: Int,
         urgency: UrgencyLevel,
-        followUpCount: Int = 0
+        followUpCount: Int = 0,
+        calmFollowUpMinutes: Int = 15
     ): Long? = when {
-        stage < STAGE_URGENT_ALERT -> if (urgency == UrgencyLevel.URGENT) 5L else 15L
+        stage < STAGE_URGENT_ALERT -> if (urgency == UrgencyLevel.URGENT) {
+            5L
+        } else {
+            calmFollowUpMinutes.toLong().coerceIn(5L, 120L)
+        }
         followUpCount < MAX_STAGE_2_FOLLOW_UPS -> 5L
         else -> null
     }
@@ -64,7 +71,8 @@ object EscalationEngine {
         rule: RepeatRule,
         zoneId: ZoneId = ZoneId.systemDefault(),
         nowMillis: Long = System.currentTimeMillis(),
-        anchorTime: LocalTime? = null
+        anchorTime: LocalTime? = null,
+        customDays: Set<Int> = emptySet()
     ): Long? {
         if (rule == RepeatRule.NONE) return null
 
@@ -88,8 +96,8 @@ object EscalationEngine {
         val targetTime = anchorTime ?: currentDt.toLocalTime()
 
         // If a late-night reminder was snoozed across midnight (e.g. 23:50 -> 00:10),
-        // recover the original occurrence date so DAILY doesn't skip a day and WEEKLY keeps its weekday.
-        var date: LocalDate = if (anchorTime != null && currentDt.toLocalTime().isBefore(anchorTime)) {
+        // recover the original occurrence date so DAILY doesn't skip a day and WEEKLY/MONTHLY/CUSTOM_DAYS stay aligned.
+        val baseDate: LocalDate = if (anchorTime != null && currentDt.toLocalTime().isBefore(anchorTime)) {
             val prevDayAnchor = ZonedDateTime.of(currentDt.toLocalDate().minusDays(1), anchorTime, zoneId)
             val elapsedSincePrevAnchor = Duration.between(prevDayAnchor, currentDt)
             if (!elapsedSincePrevAnchor.isNegative && elapsedSincePrevAnchor.toHours() <= 6L) {
@@ -101,20 +109,50 @@ object EscalationEngine {
             currentDt.toLocalDate()
         }
 
+        if (rule == RepeatRule.MONTHLY) {
+            val rawMonthDiff = ChronoUnit.MONTHS.between(
+                YearMonth.from(baseDate),
+                YearMonth.from(zoneNow.toLocalDate())
+            )
+            var monthsToAdd = maxOf(1L, rawMonthDiff - 1L)
+            var candidate: ZonedDateTime
+            while (true) {
+                val nextDate = baseDate.plusMonths(monthsToAdd)
+                candidate = ZonedDateTime.of(nextDate, targetTime, zoneId)
+                if (candidate.isAfter(zoneNow) && candidate.isAfter(currentDt)) {
+                    return candidate.toInstant().toEpochMilli()
+                }
+                monthsToAdd++
+            }
+        }
+
+        val validCustomDays = if (rule == RepeatRule.CUSTOM_DAYS) {
+            customDays.filter { it in 1..7 }.toSet()
+        } else {
+            emptySet()
+        }
+        val effectiveRule = if (rule == RepeatRule.CUSTOM_DAYS && validCustomDays.isEmpty()) {
+            RepeatRule.DAILY
+        } else {
+            rule
+        }
+
+        var date = baseDate
+
         // Fast-forward huge overdue gaps in O(1) while preserving weekday alignment for WEEKLY.
         val daysBehind = ChronoUnit.DAYS.between(date, zoneNow.toLocalDate())
         if (daysBehind > 14L) {
-            date = when (rule) {
-                RepeatRule.DAILY, RepeatRule.WEEKDAYS -> zoneNow.toLocalDate().minusDays(1)
+            date = when (effectiveRule) {
+                RepeatRule.DAILY, RepeatRule.WEEKDAYS, RepeatRule.CUSTOM_DAYS -> zoneNow.toLocalDate().minusDays(1)
                 RepeatRule.WEEKLY -> {
                     val weeksBehind = ChronoUnit.WEEKS.between(date, zoneNow.toLocalDate())
                     if (weeksBehind > 1L) date.plusWeeks(weeksBehind - 1L) else date
                 }
-                RepeatRule.HOURLY_2, RepeatRule.NONE -> date
+                RepeatRule.MONTHLY, RepeatRule.HOURLY_2, RepeatRule.NONE -> date
             }
         }
 
-        fun advanceDate(d: LocalDate): LocalDate = when (rule) {
+        fun advanceDate(d: LocalDate): LocalDate = when (effectiveRule) {
             RepeatRule.DAILY -> d.plusDays(1)
             RepeatRule.WEEKDAYS -> {
                 var next = d.plusDays(1)
@@ -124,7 +162,14 @@ object EscalationEngine {
                 next
             }
             RepeatRule.WEEKLY -> d.plusWeeks(1)
-            RepeatRule.HOURLY_2, RepeatRule.NONE -> d
+            RepeatRule.CUSTOM_DAYS -> {
+                var next = d.plusDays(1)
+                while (next.dayOfWeek.value !in validCustomDays) {
+                    next = next.plusDays(1)
+                }
+                next
+            }
+            RepeatRule.MONTHLY, RepeatRule.HOURLY_2, RepeatRule.NONE -> d
         }
 
         var candidate: ZonedDateTime
@@ -134,5 +179,54 @@ object EscalationEngine {
         } while (!candidate.isAfter(zoneNow) || !candidate.isAfter(currentDt))
 
         return candidate.toInstant().toEpochMilli()
+    }
+
+    fun isInQuietHours(dateTime: ZonedDateTime, settings: NudgeSettings): Boolean {
+        if (!settings.quietHoursEnabled) return false
+        val start = LocalTime.of(
+            settings.quietStartHour.coerceIn(0, 23),
+            settings.quietStartMinute.coerceIn(0, 59)
+        )
+        val end = LocalTime.of(
+            settings.quietEndHour.coerceIn(0, 23),
+            settings.quietEndMinute.coerceIn(0, 59)
+        )
+        if (start == end) return false
+        val current = dateTime.toLocalTime()
+        return if (start.isBefore(end)) {
+            !current.isBefore(start) && current.isBefore(end)
+        } else {
+            !current.isBefore(start) || current.isBefore(end)
+        }
+    }
+
+    fun nextQuietHoursEndMillis(now: ZonedDateTime, settings: NudgeSettings): Long {
+        val endTime = LocalTime.of(
+            settings.quietEndHour.coerceIn(0, 23),
+            settings.quietEndMinute.coerceIn(0, 59)
+        )
+        val todayEnd = ZonedDateTime.of(now.toLocalDate(), endTime, now.zone)
+        val candidate = if (todayEnd.isAfter(now)) {
+            todayEnd
+        } else {
+            val laterTodayEnd = todayEnd.withLaterOffsetAtOverlap()
+            if (laterTodayEnd.isAfter(now)) {
+                laterTodayEnd
+            } else {
+                ZonedDateTime.of(now.toLocalDate().plusDays(1), endTime, now.zone)
+            }
+        }
+        return candidate.toInstant().toEpochMilli()
+    }
+
+    fun tomorrowMorningMillis(
+        now: ZonedDateTime = ZonedDateTime.now(),
+        hour: Int = 9,
+        minute: Int = 0
+    ): Long {
+        val time = LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        return ZonedDateTime.of(now.toLocalDate().plusDays(1), time, now.zone)
+            .toInstant()
+            .toEpochMilli()
     }
 }
