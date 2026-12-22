@@ -474,4 +474,22 @@ class NaturalLanguageParserTest {
         val threeMonths = NaturalLanguageParser.parse("Replace filter every 3 months at 9am", fixedNow)
         assertEquals(RepeatRule.NONE, threeMonths.repeatRule)
     }
+
+    @Test
+    fun parsesOneWordEverydayAsDaily() {
+        val proteinShake = NaturalLanguageParser.parse("Protein shake everyday at 7pm urgent photo", fixedNow)
+        assertEquals("Protein shake", proteinShake.title)
+        assertEquals(RepeatRule.DAILY, proteinShake.repeatRule)
+        assertEquals(UrgencyLevel.URGENT, proteinShake.urgency)
+        assertEquals(ProofType.PHOTO, proteinShake.proofType)
+        assertTrue(proteinShake.detectedHints.contains("Daily"))
+        val shakeDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(proteinShake.triggerAtMillis), zone)
+        assertEquals(21, shakeDt.dayOfMonth)
+        assertEquals(19, shakeDt.hour)
+        assertEquals(0, shakeDt.minute)
+
+        val capitalized = NaturalLanguageParser.parse("Stretch Everyday at 8am", fixedNow)
+        assertEquals("Stretch", capitalized.title)
+        assertEquals(RepeatRule.DAILY, capitalized.repeatRule)
+    }
 }

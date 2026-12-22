@@ -74,7 +74,7 @@ object NaturalLanguageParser {
     private val everyWeekdayRegex = Regex("""\bevery\s+weekday(?:s)?\b|\bweekdays\b""", RegexOption.IGNORE_CASE)
     private val monthlyRegex = Regex("""\b(?:every\s+month|monthly)\b""", RegexOption.IGNORE_CASE)
     private val everyDayRegex = Regex(
-        """\b(?:every\s+day|daily|every\s+morning|every\s+afternoon|every\s+evening|every\s+night)\b""",
+        """\b(?:every\s*day|daily|every\s+morning|every\s+afternoon|every\s+evening|every\s+night)\b""",
         RegexOption.IGNORE_CASE
     )
     private val everySpecificDaysRegex = Regex(

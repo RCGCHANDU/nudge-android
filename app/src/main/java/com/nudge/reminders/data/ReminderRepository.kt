@@ -225,6 +225,12 @@ class ReminderRepository private constructor(context: Context) {
                         other.title.equals(current.title, ignoreCase = true)
                 }
 
+            val (rolledBackStreak, rolledBackBestStreak) = EscalationEngine.rollbackStreakOnReopen(
+                currentStreak = current.streakCount,
+                currentBestStreak = current.bestStreak,
+                repeatRule = current.repeatRule,
+                hasActiveRecurringSibling = hasActiveRecurringSibling
+            )
             val newTrigger = maxOf(current.triggerAtMillis, System.currentTimeMillis() + 30 * 60_000L)
             val reopened = withAnchorPopulated(
                 current.copy(
@@ -237,6 +243,8 @@ class ReminderRepository private constructor(context: Context) {
                     snoozeCount = 0,
                     followUpCount = 0,
                     lastProofNote = null,
+                    streakCount = rolledBackStreak,
+                    bestStreak = rolledBackBestStreak,
                     proofPhotoPath = null
                 ),
                 existing = current

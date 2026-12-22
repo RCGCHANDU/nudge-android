@@ -793,4 +793,26 @@ class EscalationEngineTest {
         assertEquals("Every 15 minutes", RepeatIntervalDefaults.formatFull(15, RepeatIntervalUnit.MINUTES))
         assertEquals("Every week", RepeatIntervalDefaults.formatFull(1, RepeatIntervalUnit.WEEKS))
     }
+
+    @Test
+    fun rollbackStreakOnReopenDecrementsOrResetsCleanly() {
+        // First completion (0 -> 1) reopened without sibling rolls back to 0 / best 0
+        assertEquals(0 to 0, EscalationEngine.rollbackStreakOnReopen(1, 1, RepeatRule.WEEKLY, hasActiveRecurringSibling = false))
+
+        // Ongoing streak at peak (4 / best 4) rolls back to 3 / best 3
+        assertEquals(3 to 3, EscalationEngine.rollbackStreakOnReopen(4, 4, RepeatRule.DAILY, hasActiveRecurringSibling = false))
+
+        // Ongoing streak below historical best (2 / best 7) preserves historical best 7
+        assertEquals(1 to 7, EscalationEngine.rollbackStreakOnReopen(2, 7, RepeatRule.DAILY, hasActiveRecurringSibling = false))
+
+        // Already at 0 never goes negative and preserves prior best
+        assertEquals(0 to 3, EscalationEngine.rollbackStreakOnReopen(0, 3, RepeatRule.DAILY, hasActiveRecurringSibling = false))
+
+        // Reopening when active recurring sibling already exists resets streak to 0
+        assertEquals(0 to 0, EscalationEngine.rollbackStreakOnReopen(1, 1, RepeatRule.WEEKLY, hasActiveRecurringSibling = true))
+        assertEquals(0 to 5, EscalationEngine.rollbackStreakOnReopen(3, 5, RepeatRule.DAILY, hasActiveRecurringSibling = true))
+
+        // Non-repeating reminder stays at 0
+        assertEquals(0 to 0, EscalationEngine.rollbackStreakOnReopen(0, 0, RepeatRule.NONE, hasActiveRecurringSibling = false))
+    }
 }

@@ -294,6 +294,30 @@ object EscalationEngine {
         }
     }
 
+    /**
+     * Rolls back the streak counters when a completed reminder is reopened from Done.
+     * - When reopened as a one-off copy (non-repeating or an active recurring sibling already exists),
+     *   resets streakCount to 0.
+     * - Otherwise decrements streakCount by 1 (clamped to >= 0).
+     * - Also rolls back bestStreak if it was set by that just-undone completion (bestStreak == streakCount).
+     */
+    fun rollbackStreakOnReopen(
+        currentStreak: Int,
+        currentBestStreak: Int,
+        repeatRule: RepeatRule,
+        hasActiveRecurringSibling: Boolean
+    ): Pair<Int, Int> {
+        val safeStreak = currentStreak.coerceAtLeast(0)
+        val safeBest = maxOf(currentBestStreak.coerceAtLeast(0), safeStreak)
+        if (repeatRule == RepeatRule.NONE || hasActiveRecurringSibling) {
+            val rolledBest = if (safeBest == safeStreak) 0 else safeBest
+            return 0 to rolledBest
+        }
+        val rolledStreak = (safeStreak - 1).coerceAtLeast(0)
+        val rolledBest = if (safeBest == safeStreak) rolledStreak else safeBest
+        return rolledStreak to rolledBest
+    }
+
     fun isInQuietHours(dateTime: ZonedDateTime, settings: NudgeSettings): Boolean {
         if (!settings.quietHoursEnabled) return false
         val start = LocalTime.of(
