@@ -52,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.nudge.reminders.domain.EscalationEngine
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import java.time.Instant
 import java.time.LocalDate
@@ -410,11 +412,18 @@ internal fun formatClockTime(hour: Int, minute: Int): String {
         .format(DateTimeFormatter.ofPattern("h:mm a"))
 }
 
-internal fun formatRepeatLabel(rule: RepeatRule, customDays: Set<Int>): String {
-    if (rule != RepeatRule.CUSTOM_DAYS) return rule.label
-    val valid = customDays.filter { it in 1..7 }.sorted()
-    if (valid.isEmpty()) return rule.label
-    return valid.joinToString(", ") { isoDayShortName(it) }
+internal fun formatRepeatLabel(
+    rule: RepeatRule,
+    customDays: Set<Int>,
+    repeatIntervalValue: Int = RepeatIntervalDefaults.DEFAULT_VALUE,
+    repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalDefaults.DEFAULT_UNIT
+): String = when (rule) {
+    RepeatRule.CUSTOM_DAYS -> {
+        val valid = customDays.filter { it in 1..7 }.sorted()
+        if (valid.isEmpty()) rule.label else valid.joinToString(", ") { isoDayShortName(it) }
+    }
+    RepeatRule.CUSTOM_INTERVAL -> RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+    else -> rule.label
 }
 
 internal fun isoDayShortName(isoDay: Int): String = when (isoDay) {

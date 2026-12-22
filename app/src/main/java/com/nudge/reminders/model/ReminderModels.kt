@@ -14,6 +14,19 @@ enum class ProofType(val label: String) {
     NFC("NFC tag")
 }
 
+enum class RepeatIntervalUnit(
+    val singularLabel: String,
+    val pluralLabel: String,
+    val chipLabel: String
+) {
+    MINUTES("minute", "minutes", "Minutes"),
+    HOURS("hour", "hours", "Hours"),
+    DAYS("day", "days", "Days"),
+    WEEKS("week", "weeks", "Weeks");
+
+    fun labelFor(count: Int): String = if (count == 1) singularLabel else pluralLabel
+}
+
 enum class RepeatRule(val label: String) {
     NONE("Once"),
     DAILY("Daily"),
@@ -21,7 +34,34 @@ enum class RepeatRule(val label: String) {
     WEEKLY("Weekly"),
     MONTHLY("Monthly"),
     CUSTOM_DAYS("Custom days"),
+    CUSTOM_INTERVAL("Custom interval"),
     HOURLY_2("Every 2h")
+}
+
+object RepeatIntervalDefaults {
+    const val MIN_VALUE = 1
+    const val MAX_VALUE = 999
+    const val DEFAULT_VALUE = 2
+    val DEFAULT_UNIT = RepeatIntervalUnit.HOURS
+
+    fun formatCompact(value: Int, unit: RepeatIntervalUnit): String {
+        val safeValue = value.coerceIn(MIN_VALUE, MAX_VALUE)
+        return when (unit) {
+            RepeatIntervalUnit.MINUTES -> if (safeValue == 1) "Every minute" else "Every ${safeValue}m"
+            RepeatIntervalUnit.HOURS -> if (safeValue == 1) "Every hour" else "Every ${safeValue}h"
+            RepeatIntervalUnit.DAYS -> if (safeValue == 1) "Every day" else "Every $safeValue days"
+            RepeatIntervalUnit.WEEKS -> if (safeValue == 1) "Every week" else "Every $safeValue weeks"
+        }
+    }
+
+    fun formatFull(value: Int, unit: RepeatIntervalUnit): String {
+        val safeValue = value.coerceIn(MIN_VALUE, MAX_VALUE)
+        return if (safeValue == 1) {
+            "Every ${unit.singularLabel}"
+        } else {
+            "Every $safeValue ${unit.pluralLabel}"
+        }
+    }
 }
 
 enum class AlarmSoundMode(val label: String) {
@@ -70,6 +110,8 @@ data class Reminder(
     val followUpCount: Int = 0,
     val note: String = "",
     val customDays: Set<Int> = emptySet(),
+    val repeatIntervalValue: Int = RepeatIntervalDefaults.DEFAULT_VALUE,
+    val repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalDefaults.DEFAULT_UNIT,
     val streakCount: Int = 0,
     val bestStreak: Int = 0,
     val proofPhotoPath: String? = null
@@ -89,5 +131,7 @@ data class ParsedReminder(
     val requiredSteps: Int,
     val repeatRule: RepeatRule,
     val detectedHints: List<String>,
-    val customDays: Set<Int> = emptySet()
+    val customDays: Set<Int> = emptySet(),
+    val repeatIntervalValue: Int = RepeatIntervalDefaults.DEFAULT_VALUE,
+    val repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalDefaults.DEFAULT_UNIT
 )

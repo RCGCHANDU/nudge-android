@@ -3,6 +3,8 @@ package com.nudge.reminders.domain
 import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import java.time.DayOfWeek
@@ -72,22 +74,44 @@ object EscalationEngine {
         zoneId: ZoneId = ZoneId.systemDefault(),
         nowMillis: Long = System.currentTimeMillis(),
         anchorTime: LocalTime? = null,
-        customDays: Set<Int> = emptySet()
+        customDays: Set<Int> = emptySet(),
+        repeatIntervalValue: Int = 1,
+        repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalUnit.HOURS
     ): Long? {
         if (rule == RepeatRule.NONE) return null
 
         val zoneNow = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), zoneId)
         val currentDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(currentTriggerMillis), zoneId)
+        val safeInterval = repeatIntervalValue
+            .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+            .toLong()
 
-        if (rule == RepeatRule.HOURLY_2) {
-            var candidate = currentDt.plusHours(2)
+        if (rule == RepeatRule.HOURLY_2 ||
+            (rule == RepeatRule.CUSTOM_INTERVAL && repeatIntervalUnit == RepeatIntervalUnit.HOURS)
+        ) {
+            val stepHours = if (rule == RepeatRule.HOURLY_2) 2L else safeInterval
+            var candidate = currentDt.plusHours(stepHours)
             if (!candidate.isAfter(zoneNow)) {
                 val hoursBehind = Duration.between(candidate, zoneNow).toHours()
-                if (hoursBehind >= 2) {
-                    candidate = candidate.plusHours((hoursBehind / 2) * 2)
+                if (hoursBehind >= stepHours) {
+                    candidate = candidate.plusHours((hoursBehind / stepHours) * stepHours)
                 }
                 while (!candidate.isAfter(zoneNow)) {
-                    candidate = candidate.plusHours(2)
+                    candidate = candidate.plusHours(stepHours)
+                }
+            }
+            return candidate.toInstant().toEpochMilli()
+        }
+
+        if (rule == RepeatRule.CUSTOM_INTERVAL && repeatIntervalUnit == RepeatIntervalUnit.MINUTES) {
+            var candidate = currentDt.plusMinutes(safeInterval)
+            if (!candidate.isAfter(zoneNow)) {
+                val minsBehind = Duration.between(candidate, zoneNow).toMinutes()
+                if (minsBehind >= safeInterval) {
+                    candidate = candidate.plusMinutes((minsBehind / safeInterval) * safeInterval)
+                }
+                while (!candidate.isAfter(zoneNow)) {
+                    candidate = candidate.plusMinutes(safeInterval)
                 }
             }
             return candidate.toInstant().toEpochMilli()
@@ -96,7 +120,7 @@ object EscalationEngine {
         val targetTime = anchorTime ?: currentDt.toLocalTime()
 
         // If a late-night reminder was snoozed across midnight (e.g. 23:50 -> 00:10),
-        // recover the original occurrence date so DAILY doesn't skip a day and WEEKLY/MONTHLY/CUSTOM_DAYS stay aligned.
+        // recover the original occurrence date so DAILY doesn't skip a day and WEEKLY/MONTHLY/CUSTOM_DAYS/CUSTOM_INTERVAL stay aligned.
         val baseDate: LocalDate = if (anchorTime != null && currentDt.toLocalTime().isBefore(anchorTime)) {
             val prevDayAnchor = ZonedDateTime.of(currentDt.toLocalDate().minusDays(1), anchorTime, zoneId)
             val elapsedSincePrevAnchor = Duration.between(prevDayAnchor, currentDt)
@@ -139,7 +163,7 @@ object EscalationEngine {
 
         var date = baseDate
 
-        // Fast-forward huge overdue gaps in O(1) while preserving weekday alignment for WEEKLY.
+        // Fast-forward huge overdue gaps in O(1) while preserving phase/weekday alignment.
         val daysBehind = ChronoUnit.DAYS.between(date, zoneNow.toLocalDate())
         if (daysBehind > 14L) {
             date = when (effectiveRule) {
@@ -147,6 +171,18 @@ object EscalationEngine {
                 RepeatRule.WEEKLY -> {
                     val weeksBehind = ChronoUnit.WEEKS.between(date, zoneNow.toLocalDate())
                     if (weeksBehind > 1L) date.plusWeeks(weeksBehind - 1L) else date
+                }
+                RepeatRule.CUSTOM_INTERVAL -> when (repeatIntervalUnit) {
+                    RepeatIntervalUnit.DAYS -> {
+                        val cyclesBehind = daysBehind / safeInterval
+                        if (cyclesBehind > 1L) date.plusDays((cyclesBehind - 1L) * safeInterval) else date
+                    }
+                    RepeatIntervalUnit.WEEKS -> {
+                        val weeksBehind = ChronoUnit.WEEKS.between(date, zoneNow.toLocalDate())
+                        val cyclesBehind = weeksBehind / safeInterval
+                        if (cyclesBehind > 1L) date.plusWeeks((cyclesBehind - 1L) * safeInterval) else date
+                    }
+                    RepeatIntervalUnit.MINUTES, RepeatIntervalUnit.HOURS -> date
                 }
                 RepeatRule.MONTHLY, RepeatRule.HOURLY_2, RepeatRule.NONE -> date
             }
@@ -168,6 +204,11 @@ object EscalationEngine {
                     next = next.plusDays(1)
                 }
                 next
+            }
+            RepeatRule.CUSTOM_INTERVAL -> when (repeatIntervalUnit) {
+                RepeatIntervalUnit.DAYS -> d.plusDays(safeInterval)
+                RepeatIntervalUnit.WEEKS -> d.plusWeeks(safeInterval)
+                RepeatIntervalUnit.MINUTES, RepeatIntervalUnit.HOURS -> d
             }
             RepeatRule.MONTHLY, RepeatRule.HOURLY_2, RepeatRule.NONE -> d
         }
@@ -192,9 +233,15 @@ object EscalationEngine {
         scheduledTriggerMillis: Long,
         completedAtMillis: Long,
         rule: RepeatRule,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        repeatIntervalValue: Int = 1,
+        repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalUnit.HOURS
     ): Int {
         if (rule == RepeatRule.NONE) return 0
+
+        val safeInterval = repeatIntervalValue
+            .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+            .toLong()
 
         val onTime = when (rule) {
             RepeatRule.HOURLY_2 -> {
@@ -214,6 +261,28 @@ object EscalationEngine {
                 val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
                 val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
                 !completedDate.isAfter(scheduledDate.plusDays(5))
+            }
+            RepeatRule.CUSTOM_INTERVAL -> when (repeatIntervalUnit) {
+                RepeatIntervalUnit.MINUTES -> {
+                    val graceMillis = maxOf(15L * 60_000L, safeInterval * 90_000L)
+                    completedAtMillis <= scheduledTriggerMillis + graceMillis
+                }
+                RepeatIntervalUnit.HOURS -> {
+                    val graceMillis = safeInterval * 90L * 60_000L
+                    completedAtMillis <= scheduledTriggerMillis + graceMillis
+                }
+                RepeatIntervalUnit.DAYS -> {
+                    val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
+                    val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
+                    val graceDays = if (safeInterval == 1L) 1L else minOf(safeInterval, 3L)
+                    !completedDate.isAfter(scheduledDate.plusDays(graceDays))
+                }
+                RepeatIntervalUnit.WEEKS -> {
+                    val scheduledDate = Instant.ofEpochMilli(scheduledTriggerMillis).atZone(zoneId).toLocalDate()
+                    val completedDate = Instant.ofEpochMilli(completedAtMillis).atZone(zoneId).toLocalDate()
+                    val graceDays = minOf(safeInterval * 2L, 5L)
+                    !completedDate.isAfter(scheduledDate.plusDays(graceDays))
+                }
             }
             RepeatRule.NONE -> false
         }

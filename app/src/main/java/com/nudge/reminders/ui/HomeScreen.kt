@@ -90,12 +90,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -104,6 +107,8 @@ import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import kotlinx.coroutines.delay
@@ -223,6 +228,7 @@ fun HomeScreen(
                 onCycleSteps = viewModel::cycleDraftSteps,
                 onCycleRepeat = viewModel::cycleDraftRepeat,
                 onToggleDraftCustomDay = viewModel::toggleDraftCustomDay,
+                onSetDraftCustomInterval = viewModel::setDraftCustomInterval,
                 onVoiceClick = onStartVoiceInput,
                 onAddClick = viewModel::addDraftReminder
             )
@@ -474,6 +480,9 @@ fun HomeScreen(
                 onUpdateTriggerTime = { viewModel.updateTriggerTime(detailReminder.id, it) },
                 onUpdateRepeatRule = { viewModel.updateRepeatRule(detailReminder.id, it) },
                 onToggleCustomDay = { viewModel.toggleCustomDay(detailReminder.id, it) },
+                onUpdateCustomInterval = { value, unit ->
+                    viewModel.updateCustomInterval(detailReminder.id, value, unit)
+                },
                 onUpdateUrgency = { viewModel.updateUrgency(detailReminder.id, it) },
                 onUpdateProof = { viewModel.updateProofType(detailReminder.id, it) },
                 onUpdateRequiredSteps = { viewModel.updateRequiredSteps(detailReminder.id, it) },
@@ -678,7 +687,12 @@ private fun ReminderCard(
                     if (reminder.repeatRule != RepeatRule.NONE) {
                         MiniTag(
                             icon = Icons.Rounded.Repeat,
-                            text = formatRepeatLabel(reminder.repeatRule, reminder.customDays)
+                            text = formatRepeatLabel(
+                                rule = reminder.repeatRule,
+                                customDays = reminder.customDays,
+                                repeatIntervalValue = reminder.repeatIntervalValue,
+                                repeatIntervalUnit = reminder.repeatIntervalUnit
+                            )
                         )
                     }
                     if (reminder.repeatRule != RepeatRule.NONE && reminder.streakCount > 0) {
@@ -901,6 +915,7 @@ private fun QuickCaptureBar(
     onCycleSteps: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleDraftCustomDay: (Int) -> Unit,
+    onSetDraftCustomInterval: (Int, RepeatIntervalUnit) -> Unit,
     onVoiceClick: () -> Unit,
     onAddClick: () -> Unit
 ) {
@@ -1016,7 +1031,16 @@ private fun QuickCaptureBar(
                     }
                     AssistChip(
                         onClick = onCycleRepeat,
-                        label = { Text(formatRepeatLabel(parsedPreview.repeatRule, parsedPreview.customDays)) },
+                        label = {
+                            Text(
+                                formatRepeatLabel(
+                                    rule = parsedPreview.repeatRule,
+                                    customDays = parsedPreview.customDays,
+                                    repeatIntervalValue = parsedPreview.repeatIntervalValue,
+                                    repeatIntervalUnit = parsedPreview.repeatIntervalUnit
+                                )
+                            )
+                        },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Repeat,
@@ -1031,6 +1055,13 @@ private fun QuickCaptureBar(
                     CustomDaysSelectorRow(
                         selectedDays = parsedPreview.customDays,
                         onToggleDay = onToggleDraftCustomDay
+                    )
+                } else if (parsedPreview.repeatRule == RepeatRule.CUSTOM_INTERVAL) {
+                    CustomIntervalEditorCard(
+                        intervalValue = parsedPreview.repeatIntervalValue,
+                        intervalUnit = parsedPreview.repeatIntervalUnit,
+                        onIntervalChanged = onSetDraftCustomInterval,
+                        compact = true
                     )
                 }
             }
@@ -1105,6 +1136,7 @@ private fun ReminderDetailSheet(
     onUpdateTriggerTime: (Long) -> Unit,
     onUpdateRepeatRule: (RepeatRule) -> Unit,
     onToggleCustomDay: (Int) -> Unit,
+    onUpdateCustomInterval: (Int, RepeatIntervalUnit) -> Unit,
     onUpdateUrgency: (UrgencyLevel) -> Unit,
     onUpdateProof: (ProofType) -> Unit,
     onUpdateRequiredSteps: (Int) -> Unit,
@@ -1254,7 +1286,14 @@ private fun ReminderDetailSheet(
                 Text(
                     text = formatTriggerTime(reminder.triggerAtMillis, nowMillis) +
                         if (reminder.repeatRule != RepeatRule.NONE) {
-                            " · ${formatRepeatLabel(reminder.repeatRule, reminder.customDays)}"
+                            " · ${
+                                formatRepeatLabel(
+                                    rule = reminder.repeatRule,
+                                    customDays = reminder.customDays,
+                                    repeatIntervalValue = reminder.repeatIntervalValue,
+                                    repeatIntervalUnit = reminder.repeatIntervalUnit
+                                )
+                            }"
                         } else {
                             ""
                         },
@@ -1422,7 +1461,7 @@ private fun ReminderDetailSheet(
 
         HorizontalDivider()
 
-        // Repeat rule & Custom days
+        // Repeat rule & Custom days / Custom interval
         Text(
             text = "Repeat",
             style = MaterialTheme.typography.labelMedium,
@@ -1433,8 +1472,10 @@ private fun ReminderDetailSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             NudgeViewModel.ORDERED_REPEAT_RULES.forEach { rule ->
+                val isSelected = reminder.repeatRule == rule ||
+                    (rule == RepeatRule.CUSTOM_INTERVAL && reminder.repeatRule == RepeatRule.HOURLY_2)
                 FilterChip(
-                    selected = reminder.repeatRule == rule,
+                    selected = isSelected,
                     onClick = { onUpdateRepeatRule(rule) },
                     label = { Text(rule.label) }
                 )
@@ -1445,6 +1486,25 @@ private fun ReminderDetailSheet(
             CustomDaysSelectorRow(
                 selectedDays = reminder.customDays,
                 onToggleDay = onToggleCustomDay
+            )
+        } else if (reminder.repeatRule == RepeatRule.CUSTOM_INTERVAL ||
+            reminder.repeatRule == RepeatRule.HOURLY_2
+        ) {
+            val effectiveValue = if (reminder.repeatRule == RepeatRule.HOURLY_2) {
+                2
+            } else {
+                reminder.repeatIntervalValue
+            }
+            val effectiveUnit = if (reminder.repeatRule == RepeatRule.HOURLY_2) {
+                RepeatIntervalUnit.HOURS
+            } else {
+                reminder.repeatIntervalUnit
+            }
+            CustomIntervalEditorCard(
+                intervalValue = effectiveValue,
+                intervalUnit = effectiveUnit,
+                onIntervalChanged = onUpdateCustomInterval,
+                compact = false
             )
         }
 
@@ -1741,6 +1801,159 @@ private fun SnoozeOptionButton(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CustomIntervalEditorCard(
+    intervalValue: Int,
+    intervalUnit: RepeatIntervalUnit,
+    onIntervalChanged: (Int, RepeatIntervalUnit) -> Unit,
+    compact: Boolean = false
+) {
+    val safeValue = intervalValue.coerceIn(
+        RepeatIntervalDefaults.MIN_VALUE,
+        RepeatIntervalDefaults.MAX_VALUE
+    )
+    var numberDraft by remember { mutableStateOf(safeValue.toString()) }
+    LaunchedEffect(safeValue) {
+        if (numberDraft.toIntOrNull() != safeValue) {
+            numberDraft = safeValue.toString()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Repeat every",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = RepeatIntervalDefaults.formatFull(safeValue, intervalUnit),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                IconButton(
+                    onClick = {
+                        val next = (safeValue - 1).coerceAtLeast(RepeatIntervalDefaults.MIN_VALUE)
+                        numberDraft = next.toString()
+                        onIntervalChanged(next, intervalUnit)
+                    },
+                    enabled = safeValue > RepeatIntervalDefaults.MIN_VALUE
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Remove,
+                        contentDescription = "Decrease repeat interval"
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                OutlinedTextField(
+                    value = numberDraft,
+                    onValueChange = { raw ->
+                        val digitsOnly = raw.filter { it.isDigit() }.take(3)
+                        numberDraft = digitsOnly
+                        val parsed = digitsOnly.toIntOrNull()
+                        if (parsed != null && parsed >= RepeatIntervalDefaults.MIN_VALUE) {
+                            onIntervalChanged(
+                                parsed.coerceIn(
+                                    RepeatIntervalDefaults.MIN_VALUE,
+                                    RepeatIntervalDefaults.MAX_VALUE
+                                ),
+                                intervalUnit
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.titleMedium.copy(textAlign = TextAlign.Center),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            val parsed = numberDraft.toIntOrNull()
+                            val clamped = (parsed ?: safeValue).coerceIn(
+                                RepeatIntervalDefaults.MIN_VALUE,
+                                RepeatIntervalDefaults.MAX_VALUE
+                            )
+                            numberDraft = clamped.toString()
+                            onIntervalChanged(clamped, intervalUnit)
+                        }
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .width(88.dp)
+                        .semantics { contentDescription = "Repeat interval number" }
+                        .onFocusChanged { focusState ->
+                            if (!focusState.isFocused) {
+                                val parsed = numberDraft.toIntOrNull()
+                                val clamped = (parsed ?: safeValue).coerceIn(
+                                    RepeatIntervalDefaults.MIN_VALUE,
+                                    RepeatIntervalDefaults.MAX_VALUE
+                                )
+                                numberDraft = clamped.toString()
+                                if (clamped != safeValue) {
+                                    onIntervalChanged(clamped, intervalUnit)
+                                }
+                            }
+                        }
+                )
+
+                Spacer(Modifier.width(8.dp))
+
+                IconButton(
+                    onClick = {
+                        val next = (safeValue + 1).coerceAtMost(RepeatIntervalDefaults.MAX_VALUE)
+                        numberDraft = next.toString()
+                        onIntervalChanged(next, intervalUnit)
+                    },
+                    enabled = safeValue < RepeatIntervalDefaults.MAX_VALUE
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Increase repeat interval"
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                RepeatIntervalUnit.entries.forEach { unit ->
+                    FilterChip(
+                        selected = intervalUnit == unit,
+                        onClick = { onIntervalChanged(safeValue, unit) },
+                        label = { Text(unit.chipLabel) }
+                    )
+                }
+            }
+        }
     }
 }
 

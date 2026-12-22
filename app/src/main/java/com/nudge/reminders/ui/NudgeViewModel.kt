@@ -15,6 +15,8 @@ import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import com.nudge.reminders.widget.NudgeWidgetProvider
@@ -41,6 +43,8 @@ data class DraftOverrides(
     val proofType: ProofType? = null,
     val repeatRule: RepeatRule? = null,
     val customDays: Set<Int>? = null,
+    val repeatIntervalValue: Int? = null,
+    val repeatIntervalUnit: RepeatIntervalUnit? = null,
     val requiredSteps: Int? = null
 )
 
@@ -270,7 +274,8 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cycleDraftRepeat() {
         val current = effectiveDraftRepeat()
-        val idx = ORDERED_REPEAT_RULES.indexOf(current)
+        val normalized = if (current == RepeatRule.HOURLY_2) RepeatRule.CUSTOM_INTERVAL else current
+        val idx = ORDERED_REPEAT_RULES.indexOf(normalized).coerceAtLeast(0)
         val next = ORDERED_REPEAT_RULES[(idx + 1) % ORDERED_REPEAT_RULES.size]
         val nextCustomDays = if (next == RepeatRule.CUSTOM_DAYS) {
             val existing = _overrides.value.customDays
@@ -283,7 +288,40 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _overrides.value.customDays
         }
-        updateOverrides(_overrides.value.copy(repeatRule = next, customDays = nextCustomDays))
+        val nextIntervalValue = if (next == RepeatRule.CUSTOM_INTERVAL) {
+            (_overrides.value.repeatIntervalValue
+                ?: _parsedPreview.value?.repeatIntervalValue
+                ?: RepeatIntervalDefaults.DEFAULT_VALUE)
+                .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+        } else {
+            _overrides.value.repeatIntervalValue
+        }
+        val nextIntervalUnit = if (next == RepeatRule.CUSTOM_INTERVAL) {
+            _overrides.value.repeatIntervalUnit
+                ?: _parsedPreview.value?.repeatIntervalUnit
+                ?: RepeatIntervalDefaults.DEFAULT_UNIT
+        } else {
+            _overrides.value.repeatIntervalUnit
+        }
+        updateOverrides(
+            _overrides.value.copy(
+                repeatRule = next,
+                customDays = nextCustomDays,
+                repeatIntervalValue = nextIntervalValue,
+                repeatIntervalUnit = nextIntervalUnit
+            )
+        )
+    }
+
+    fun setDraftCustomInterval(value: Int, unit: RepeatIntervalUnit) {
+        val clamped = value.coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+        updateOverrides(
+            _overrides.value.copy(
+                repeatRule = RepeatRule.CUSTOM_INTERVAL,
+                repeatIntervalValue = clamped,
+                repeatIntervalUnit = unit
+            )
+        )
     }
 
     fun toggleDraftCustomDay(isoDay: Int) {
@@ -326,6 +364,11 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             requiredSteps = parsed.requiredSteps,
             repeatRule = parsed.repeatRule,
             customDays = finalCustomDays,
+            repeatIntervalValue = parsed.repeatIntervalValue.coerceIn(
+                RepeatIntervalDefaults.MIN_VALUE,
+                RepeatIntervalDefaults.MAX_VALUE
+            ),
+            repeatIntervalUnit = parsed.repeatIntervalUnit,
             escalationEnabled = true,
             anchorHour = triggerZdt.hour,
             anchorMinute = triggerZdt.minute
@@ -596,7 +639,43 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 current.customDays
             }
-            current.copy(repeatRule = repeatRule, customDays = nextCustomDays)
+            val (nextIntervalValue, nextIntervalUnit) = when {
+                repeatRule == RepeatRule.CUSTOM_INTERVAL && current.repeatRule == RepeatRule.HOURLY_2 ->
+                    2 to RepeatIntervalUnit.HOURS
+                repeatRule == RepeatRule.CUSTOM_INTERVAL ->
+                    current.repeatIntervalValue.coerceIn(
+                        RepeatIntervalDefaults.MIN_VALUE,
+                        RepeatIntervalDefaults.MAX_VALUE
+                    ) to current.repeatIntervalUnit
+                else -> current.repeatIntervalValue to current.repeatIntervalUnit
+            }
+            current.copy(
+                repeatRule = repeatRule,
+                customDays = nextCustomDays,
+                repeatIntervalValue = nextIntervalValue,
+                repeatIntervalUnit = nextIntervalUnit
+            )
+        }
+        if (updated != null) {
+            refreshWidgets()
+        }
+    }
+
+    fun updateCustomInterval(reminderId: String, value: Int, unit: RepeatIntervalUnit) {
+        val clamped = value.coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+        val updated = repo.update(reminderId) { current ->
+            if (current.repeatRule == RepeatRule.CUSTOM_INTERVAL &&
+                current.repeatIntervalValue == clamped &&
+                current.repeatIntervalUnit == unit
+            ) {
+                current
+            } else {
+                current.copy(
+                    repeatRule = RepeatRule.CUSTOM_INTERVAL,
+                    repeatIntervalValue = clamped,
+                    repeatIntervalUnit = unit
+                )
+            }
         }
         if (updated != null) {
             refreshWidgets()
@@ -866,6 +945,9 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             overrides.customDays != null -> overrides.customDays.filter { it in 1..7 }.toSet()
             else -> base.customDays.filter { it in 1..7 }.toSet()
         }
+        val effectiveIntervalValue = (overrides.repeatIntervalValue ?: base.repeatIntervalValue)
+            .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+        val effectiveIntervalUnit = overrides.repeatIntervalUnit ?: base.repeatIntervalUnit
         var adjustedTrigger = overrides.triggerAtMillis ?: base.triggerAtMillis
 
         if (overrides.triggerAtMillis == null) {
@@ -893,6 +975,19 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
                         adjustedTrigger = now + 2 * 60 * 60_000L
                     }
                 }
+                overrides.repeatRule == RepeatRule.CUSTOM_INTERVAL && base.repeatRule != RepeatRule.CUSTOM_INTERVAL -> {
+                    val now = System.currentTimeMillis()
+                    if (adjustedTrigger <= now) {
+                        val baseZdt = Instant.ofEpochMilli(now).atZone(zone)
+                        val bumped = when (effectiveIntervalUnit) {
+                            RepeatIntervalUnit.MINUTES -> baseZdt.plusMinutes(effectiveIntervalValue.toLong())
+                            RepeatIntervalUnit.HOURS -> baseZdt.plusHours(effectiveIntervalValue.toLong())
+                            RepeatIntervalUnit.DAYS -> baseZdt.plusDays(effectiveIntervalValue.toLong())
+                            RepeatIntervalUnit.WEEKS -> baseZdt.plusWeeks(effectiveIntervalValue.toLong())
+                        }
+                        adjustedTrigger = bumped.toInstant().toEpochMilli()
+                    }
+                }
             }
         }
 
@@ -902,6 +997,8 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             proofType = overrides.proofType ?: base.proofType,
             repeatRule = effectiveRepeat,
             customDays = effectiveCustomDays,
+            repeatIntervalValue = effectiveIntervalValue,
+            repeatIntervalUnit = effectiveIntervalUnit,
             requiredSteps = overrides.requiredSteps ?: base.requiredSteps
         )
     }
@@ -917,7 +1014,7 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             RepeatRule.WEEKLY,
             RepeatRule.MONTHLY,
             RepeatRule.CUSTOM_DAYS,
-            RepeatRule.HOURLY_2
+            RepeatRule.CUSTOM_INTERVAL
         )
     }
 }

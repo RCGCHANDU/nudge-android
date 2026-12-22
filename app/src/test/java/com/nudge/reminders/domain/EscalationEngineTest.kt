@@ -4,6 +4,8 @@ import com.nudge.reminders.model.MicroStep
 import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import org.junit.Assert.assertEquals
@@ -602,5 +604,193 @@ class EscalationEngineTest {
         assertEquals(0, defaultReminder.streakCount)
         assertEquals(0, defaultReminder.bestStreak)
         assertNull(defaultReminder.proofPhotoPath)
+    }
+
+    @Test
+    fun customIntervalRecurrenceHandlesMinutesHoursDaysAndWeeks() {
+        val base = ZonedDateTime.of(2026, 12, 21, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        // Every 45 minutes (on-time & overdue jump)
+        val next45m = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = base,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = base + 60_000L,
+            repeatIntervalValue = 45,
+            repeatIntervalUnit = RepeatIntervalUnit.MINUTES
+        )!!
+        val next45mDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(next45m), zone)
+        assertEquals(8, next45mDt.hour)
+        assertEquals(45, next45mDt.minute)
+
+        val overdue45mNow = ZonedDateTime.of(2026, 12, 21, 10, 40, 0, 0, zone).toInstant().toEpochMilli()
+        val nextOverdue45m = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = base,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = overdue45mNow,
+            repeatIntervalValue = 45,
+            repeatIntervalUnit = RepeatIntervalUnit.MINUTES
+        )!!
+        val nextOverdue45mDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nextOverdue45m), zone)
+        assertEquals(11, nextOverdue45mDt.hour)
+        assertEquals(0, nextOverdue45mDt.minute)
+
+        // Every 3 hours (overdue across a day preserves 3h cadence)
+        val overdue3hNow = ZonedDateTime.of(2026, 12, 22, 10, 15, 0, 0, zone).toInstant().toEpochMilli()
+        val next3h = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = base,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = overdue3hNow,
+            repeatIntervalValue = 3,
+            repeatIntervalUnit = RepeatIntervalUnit.HOURS
+        )!!
+        val next3hDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(next3h), zone)
+        assertEquals(22, next3hDt.dayOfMonth)
+        assertEquals(11, next3hDt.hour)
+        assertEquals(0, next3hDt.minute)
+
+        // Every 3 days with anchor time preserved after snooze + overdue phase alignment
+        val snoozedTrigger = ZonedDateTime.of(2026, 12, 21, 8, 25, 0, 0, zone).toInstant().toEpochMilli()
+        val next3d = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = snoozedTrigger,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = snoozedTrigger + 60_000L,
+            anchorTime = LocalTime.of(8, 0),
+            repeatIntervalValue = 3,
+            repeatIntervalUnit = RepeatIntervalUnit.DAYS
+        )!!
+        val next3dDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(next3d), zone)
+        assertEquals(24, next3dDt.dayOfMonth)
+        assertEquals(8, next3dDt.hour)
+        assertEquals(0, next3dDt.minute)
+
+        // Overdue 3-day cadence from Dec 1 completed Dec 22 -> lands on Dec 25 (1 + 8*3 = 25)
+        val dec1 = ZonedDateTime.of(2026, 12, 1, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val dec22Noon = ZonedDateTime.of(2026, 12, 22, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val overdue3d = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = dec1,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = dec22Noon,
+            anchorTime = LocalTime.of(8, 0),
+            repeatIntervalValue = 3,
+            repeatIntervalUnit = RepeatIntervalUnit.DAYS
+        )!!
+        val overdue3dDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(overdue3d), zone)
+        assertEquals(12, overdue3dDt.monthValue)
+        assertEquals(25, overdue3dDt.dayOfMonth)
+        assertEquals(8, overdue3dDt.hour)
+
+        // Every 2 weeks preserves weekday & wall-clock anchor even after huge overdue gap
+        val dec7Mon = ZonedDateTime.of(2026, 12, 7, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val jan10 = ZonedDateTime.of(2027, 1, 10, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val next2w = EscalationEngine.nextRecurrenceMillis(
+            currentTriggerMillis = dec7Mon,
+            rule = RepeatRule.CUSTOM_INTERVAL,
+            zoneId = zone,
+            nowMillis = jan10,
+            anchorTime = LocalTime.of(9, 0),
+            repeatIntervalValue = 2,
+            repeatIntervalUnit = RepeatIntervalUnit.WEEKS
+        )!!
+        val next2wDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(next2w), zone)
+        // Dec 7 -> Dec 21 -> Jan 4 -> Jan 18 (Monday)
+        assertEquals(2027, next2wDt.year)
+        assertEquals(1, next2wDt.monthValue)
+        assertEquals(18, next2wDt.dayOfMonth)
+        assertEquals(DayOfWeek.MONDAY, next2wDt.dayOfWeek)
+        assertEquals(9, next2wDt.hour)
+    }
+
+    @Test
+    fun nextStreakCountCustomIntervalRespectsUnitGraceWindows() {
+        val scheduled = ZonedDateTime.of(2026, 12, 21, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        // 30 minutes -> 45m grace
+        assertEquals(
+            4,
+            EscalationEngine.nextStreakCount(
+                3, scheduled, scheduled + 45 * 60_000L,
+                RepeatRule.CUSTOM_INTERVAL, zone, 30, RepeatIntervalUnit.MINUTES
+            )
+        )
+        assertEquals(
+            1,
+            EscalationEngine.nextStreakCount(
+                3, scheduled, scheduled + 46 * 60_000L,
+                RepeatRule.CUSTOM_INTERVAL, zone, 30, RepeatIntervalUnit.MINUTES
+            )
+        )
+
+        // 3 hours -> 4.5h grace (270m)
+        assertEquals(
+            5,
+            EscalationEngine.nextStreakCount(
+                4, scheduled, scheduled + 270 * 60_000L,
+                RepeatRule.CUSTOM_INTERVAL, zone, 3, RepeatIntervalUnit.HOURS
+            )
+        )
+        assertEquals(
+            1,
+            EscalationEngine.nextStreakCount(
+                4, scheduled, scheduled + 271 * 60_000L,
+                RepeatRule.CUSTOM_INTERVAL, zone, 3, RepeatIntervalUnit.HOURS
+            )
+        )
+
+        // 3 days -> +3 days grace (Dec 24 end ok, Dec 25 resets)
+        val dec24End = ZonedDateTime.of(2026, 12, 24, 23, 59, 0, 0, zone).toInstant().toEpochMilli()
+        val dec25Start = ZonedDateTime.of(2026, 12, 25, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(
+            6,
+            EscalationEngine.nextStreakCount(
+                5, scheduled, dec24End,
+                RepeatRule.CUSTOM_INTERVAL, zone, 3, RepeatIntervalUnit.DAYS
+            )
+        )
+        assertEquals(
+            1,
+            EscalationEngine.nextStreakCount(
+                5, scheduled, dec25Start,
+                RepeatRule.CUSTOM_INTERVAL, zone, 3, RepeatIntervalUnit.DAYS
+            )
+        )
+
+        // 2 weeks -> +4 days grace (Dec 25 end ok, Dec 26 resets)
+        val dec25End = ZonedDateTime.of(2026, 12, 25, 23, 59, 0, 0, zone).toInstant().toEpochMilli()
+        val dec26Start = ZonedDateTime.of(2026, 12, 26, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(
+            7,
+            EscalationEngine.nextStreakCount(
+                6, scheduled, dec25End,
+                RepeatRule.CUSTOM_INTERVAL, zone, 2, RepeatIntervalUnit.WEEKS
+            )
+        )
+        assertEquals(
+            1,
+            EscalationEngine.nextStreakCount(
+                6, scheduled, dec26Start,
+                RepeatRule.CUSTOM_INTERVAL, zone, 2, RepeatIntervalUnit.WEEKS
+            )
+        )
+    }
+
+    @Test
+    fun repeatIntervalDefaultsFormatLabelsCleanly() {
+        assertEquals("Every minute", RepeatIntervalDefaults.formatCompact(1, RepeatIntervalUnit.MINUTES))
+        assertEquals("Every 15m", RepeatIntervalDefaults.formatCompact(15, RepeatIntervalUnit.MINUTES))
+        assertEquals("Every hour", RepeatIntervalDefaults.formatCompact(1, RepeatIntervalUnit.HOURS))
+        assertEquals("Every 3h", RepeatIntervalDefaults.formatCompact(3, RepeatIntervalUnit.HOURS))
+        assertEquals("Every day", RepeatIntervalDefaults.formatCompact(1, RepeatIntervalUnit.DAYS))
+        assertEquals("Every 3 days", RepeatIntervalDefaults.formatCompact(3, RepeatIntervalUnit.DAYS))
+        assertEquals("Every week", RepeatIntervalDefaults.formatCompact(1, RepeatIntervalUnit.WEEKS))
+        assertEquals("Every 2 weeks", RepeatIntervalDefaults.formatCompact(2, RepeatIntervalUnit.WEEKS))
+
+        assertEquals("Every 3 hours", RepeatIntervalDefaults.formatFull(3, RepeatIntervalUnit.HOURS))
+        assertEquals("Every 15 minutes", RepeatIntervalDefaults.formatFull(15, RepeatIntervalUnit.MINUTES))
+        assertEquals("Every week", RepeatIntervalDefaults.formatFull(1, RepeatIntervalUnit.WEEKS))
     }
 }

@@ -6,6 +6,8 @@ import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.MicroStep
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -129,7 +131,9 @@ class ReminderRepository private constructor(context: Context) {
                     currentStreak = current.streakCount,
                     scheduledTriggerMillis = current.triggerAtMillis,
                     completedAtMillis = now,
-                    rule = current.repeatRule
+                    rule = current.repeatRule,
+                    repeatIntervalValue = current.repeatIntervalValue,
+                    repeatIntervalUnit = current.repeatIntervalUnit
                 )
             } else {
                 0
@@ -158,14 +162,20 @@ class ReminderRepository private constructor(context: Context) {
                 rule = current.repeatRule,
                 nowMillis = now,
                 anchorTime = anchored.anchorLocalTime(),
-                customDays = current.customDays
+                customDays = current.customDays,
+                repeatIntervalValue = current.repeatIntervalValue,
+                repeatIntervalUnit = current.repeatIntervalUnit
             )
             val nextReminder = if (nextTrigger != null) {
                 val nextDt = ZonedDateTime.ofInstant(
                     Instant.ofEpochMilli(nextTrigger),
                     ZoneId.systemDefault()
                 )
-                val (nextAnchorHour, nextAnchorMinute) = if (current.repeatRule == RepeatRule.HOURLY_2) {
+                val isElapsedCadence = current.repeatRule == RepeatRule.HOURLY_2 ||
+                    (current.repeatRule == RepeatRule.CUSTOM_INTERVAL &&
+                        (current.repeatIntervalUnit == RepeatIntervalUnit.MINUTES ||
+                            current.repeatIntervalUnit == RepeatIntervalUnit.HOURS))
+                val (nextAnchorHour, nextAnchorMinute) = if (isElapsedCadence) {
                     nextDt.hour to nextDt.minute
                 } else {
                     (anchored.anchorHour ?: nextDt.hour) to (anchored.anchorMinute ?: nextDt.minute)
@@ -604,6 +614,8 @@ class ReminderRepository private constructor(context: Context) {
         put("requiredSteps", r.requiredSteps)
         if (r.nfcTagId != null) put("nfcTagId", r.nfcTagId) else put("nfcTagId", JSONObject.NULL)
         put("repeatRule", r.repeatRule.name)
+        put("repeatIntervalValue", r.repeatIntervalValue.coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE))
+        put("repeatIntervalUnit", r.repeatIntervalUnit.name)
         put("escalationEnabled", r.escalationEnabled)
         put("escalationStage", r.escalationStage)
         put("snoozeCount", r.snoozeCount)
@@ -681,6 +693,13 @@ class ReminderRepository private constructor(context: Context) {
         } else {
             o.optString("proofPhotoPath").takeIf { it.isNotBlank() }
         }
+        val repeatRule = enumValueOrDefault(o.optString("repeatRule"), RepeatRule.NONE)
+        val repeatIntervalValue = o.optInt("repeatIntervalValue", RepeatIntervalDefaults.DEFAULT_VALUE)
+            .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
+        val repeatIntervalUnit = enumValueOrDefault(
+            o.optString("repeatIntervalUnit"),
+            RepeatIntervalDefaults.DEFAULT_UNIT
+        )
         return Reminder(
             id = o.getString("id"),
             title = o.getString("title"),
@@ -689,7 +708,7 @@ class ReminderRepository private constructor(context: Context) {
             proofType = enumValueOrDefault(o.optString("proofType"), ProofType.NONE),
             requiredSteps = o.optInt("requiredSteps", 15).coerceIn(5, 500),
             nfcTagId = if (o.isNull("nfcTagId")) null else o.optString("nfcTagId").takeIf { it.isNotBlank() },
-            repeatRule = enumValueOrDefault(o.optString("repeatRule"), RepeatRule.NONE),
+            repeatRule = repeatRule,
             escalationEnabled = o.optBoolean("escalationEnabled", true),
             escalationStage = o.optInt("escalationStage", 0).coerceIn(0, 2),
             snoozeCount = o.optInt("snoozeCount", 0).coerceAtLeast(0),
@@ -703,6 +722,8 @@ class ReminderRepository private constructor(context: Context) {
             followUpCount = o.optInt("followUpCount", 0).coerceAtLeast(0),
             note = note,
             customDays = customDays,
+            repeatIntervalValue = repeatIntervalValue,
+            repeatIntervalUnit = repeatIntervalUnit,
             streakCount = streakCount,
             bestStreak = bestStreak,
             proofPhotoPath = proofPhotoPath

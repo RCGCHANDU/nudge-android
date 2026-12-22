@@ -1,6 +1,8 @@
 package com.nudge.reminders.domain
 
 import com.nudge.reminders.model.ProofType
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import org.junit.Assert.assertEquals
@@ -371,5 +373,105 @@ class NaturalLanguageParserTest {
         val satPrepDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(satPrep.triggerAtMillis), zone)
         assertEquals(21, satPrepDt.dayOfMonth)
         assertEquals(16, satPrepDt.hour)
+    }
+
+    @Test
+    fun parsesCustomRepeatingIntervalsForMinutesHoursDaysAndWeeks() {
+        val every15Mins = NaturalLanguageParser.parse("Check posture every 15 minutes", fixedNow)
+        assertEquals("Check posture", every15Mins.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, every15Mins.repeatRule)
+        assertEquals(15, every15Mins.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.MINUTES, every15Mins.repeatIntervalUnit)
+        assertTrue(every15Mins.detectedHints.contains("Every 15m"))
+        assertEquals(fixedNow.plusMinutes(15).toInstant().toEpochMilli(), every15Mins.triggerAtMillis)
+
+        val every3Hours = NaturalLanguageParser.parse("Drink water every 3 hours", fixedNow)
+        assertEquals("Drink water", every3Hours.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, every3Hours.repeatRule)
+        assertEquals(3, every3Hours.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.HOURS, every3Hours.repeatIntervalUnit)
+        assertTrue(every3Hours.detectedHints.contains("Every 3h"))
+        assertEquals(fixedNow.plusHours(3).toInstant().toEpochMilli(), every3Hours.triggerAtMillis)
+
+        val every2Hours = NaturalLanguageParser.parse("Take eye break every 2h", fixedNow)
+        assertEquals("Take eye break", every2Hours.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, every2Hours.repeatRule)
+        assertEquals(2, every2Hours.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.HOURS, every2Hours.repeatIntervalUnit)
+        assertEquals(fixedNow.plusHours(2).toInstant().toEpochMilli(), every2Hours.triggerAtMillis)
+
+        val every3DaysAt8 = NaturalLanguageParser.parse("Water plants every 3 days at 8am", fixedNow)
+        assertEquals("Water plants", every3DaysAt8.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, every3DaysAt8.repeatRule)
+        assertEquals(3, every3DaysAt8.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.DAYS, every3DaysAt8.repeatIntervalUnit)
+        assertTrue(every3DaysAt8.detectedHints.contains("Every 3 days"))
+        val plantsDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(every3DaysAt8.triggerAtMillis), zone)
+        assertEquals(22, plantsDt.dayOfMonth)
+        assertEquals(8, plantsDt.hour)
+
+        val every2Weeks = NaturalLanguageParser.parse("Change bedsheets every 2 weeks at 6pm", fixedNow)
+        assertEquals("Change bedsheets", every2Weeks.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, every2Weeks.repeatRule)
+        assertEquals(2, every2Weeks.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.WEEKS, every2Weeks.repeatIntervalUnit)
+        assertTrue(every2Weeks.detectedHints.contains("Every 2 weeks"))
+        val sheetsDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(every2Weeks.triggerAtMillis), zone)
+        assertEquals(21, sheetsDt.dayOfMonth)
+        assertEquals(18, sheetsDt.hour)
+    }
+
+    @Test
+    fun parsesSpokenAndShorthandCustomIntervalsAndClampsExtremes() {
+        val otherDay = NaturalLanguageParser.parse("Run every other day at 7am", fixedNow)
+        assertEquals("Run", otherDay.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, otherDay.repeatRule)
+        assertEquals(2, otherDay.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.DAYS, otherDay.repeatIntervalUnit)
+
+        val biweekly = NaturalLanguageParser.parse("Pay cleaner biweekly Friday at 5pm", fixedNow)
+        assertEquals("Pay cleaner", biweekly.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, biweekly.repeatRule)
+        assertEquals(2, biweekly.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.WEEKS, biweekly.repeatIntervalUnit)
+        val cleanerDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(biweekly.triggerAtMillis), zone)
+        assertEquals(DayOfWeek.FRIDAY, cleanerDt.dayOfWeek)
+        assertEquals(17, cleanerDt.hour)
+
+        val hourly = NaturalLanguageParser.parse("Stand up hourly", fixedNow)
+        assertEquals("Stand up", hourly.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, hourly.repeatRule)
+        assertEquals(1, hourly.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.HOURS, hourly.repeatIntervalUnit)
+        assertEquals(fixedNow.plusHours(1).toInstant().toEpochMilli(), hourly.triggerAtMillis)
+
+        val halfHour = NaturalLanguageParser.parse("Rest eyes every half hour", fixedNow)
+        assertEquals("Rest eyes", halfHour.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, halfHour.repeatRule)
+        assertEquals(30, halfHour.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.MINUTES, halfHour.repeatIntervalUnit)
+        assertEquals(fixedNow.plusMinutes(30).toInstant().toEpochMilli(), halfHour.triggerAtMillis)
+
+        val wordNumbers = NaturalLanguageParser.parse("Take pills every three hours at 2pm", fixedNow)
+        assertEquals("Take pills", wordNumbers.title)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, wordNumbers.repeatRule)
+        assertEquals(3, wordNumbers.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.HOURS, wordNumbers.repeatIntervalUnit)
+        val pillsDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(wordNumbers.triggerAtMillis), zone)
+        assertEquals(14, pillsDt.hour)
+
+        val clampedHigh = NaturalLanguageParser.parse("Backup every 99999 days", fixedNow)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, clampedHigh.repeatRule)
+        assertEquals(RepeatIntervalDefaults.MAX_VALUE, clampedHigh.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.DAYS, clampedHigh.repeatIntervalUnit)
+
+        val clampedZero = NaturalLanguageParser.parse("Check oven every 0 minutes", fixedNow)
+        assertEquals(RepeatRule.CUSTOM_INTERVAL, clampedZero.repeatRule)
+        assertEquals(RepeatIntervalDefaults.MIN_VALUE, clampedZero.repeatIntervalValue)
+        assertEquals(RepeatIntervalUnit.MINUTES, clampedZero.repeatIntervalUnit)
+
+        // Make sure "every 3 months" doesn't mis-match the single-letter "m" unit
+        val threeMonths = NaturalLanguageParser.parse("Replace filter every 3 months at 9am", fixedNow)
+        assertEquals(RepeatRule.NONE, threeMonths.repeatRule)
     }
 }

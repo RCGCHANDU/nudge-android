@@ -2,6 +2,8 @@ package com.nudge.reminders.domain
 
 import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
+import com.nudge.reminders.model.RepeatIntervalDefaults
+import com.nudge.reminders.model.RepeatIntervalUnit
 import com.nudge.reminders.model.RepeatRule
 import com.nudge.reminders.model.UrgencyLevel
 import java.time.DayOfWeek
@@ -54,7 +56,21 @@ object NaturalLanguageParser {
         """(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tues|weds|thurs|thur|mon|tue|wed|thu|fri|sat|sun)"""
     private val weekdayTokenRegex = Regex("""\b$everyWeekdayWordPattern\b""", RegexOption.IGNORE_CASE)
 
-    private val every2HoursRegex = Regex("""\bevery\s+(?:2|two)\s*(?:hours?|hrs?|h)\b""", RegexOption.IGNORE_CASE)
+    private val everyHalfHourRegex = Regex(
+        """\bevery\s+half(?:\s+an)?\s+hour\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val everyQuarterHourRegex = Regex(
+        """\bevery\s+quarter(?:\s+of\s+an)?\s+hour\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val everyCustomIntervalRegex = Regex(
+        """\bevery\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty[-\s]?five|sixty|other)\s*(minutes?|mins?|min|m|hours?|hrs?|hr|h|days?|d|weeks?|wks?|wk|w)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val hourlyRegex = Regex("""\b(?:every\s+hour|hourly)\b""", RegexOption.IGNORE_CASE)
+    private val everyMinuteRegex = Regex("""\bevery\s+minute\b""", RegexOption.IGNORE_CASE)
+    private val biweeklyRegex = Regex("""\b(?:bi-?weekly|fortnightly)\b""", RegexOption.IGNORE_CASE)
     private val everyWeekdayRegex = Regex("""\bevery\s+weekday(?:s)?\b|\bweekdays\b""", RegexOption.IGNORE_CASE)
     private val monthlyRegex = Regex("""\b(?:every\s+month|monthly)\b""", RegexOption.IGNORE_CASE)
     private val everyDayRegex = Regex(
@@ -184,13 +200,59 @@ object NaturalLanguageParser {
         var recurrencePartOfDay: PartOfDay? = null
         var recurrenceTargetDays: List<DayOfWeek> = emptyList()
         var customDays: Set<Int> = emptySet()
+        var repeatIntervalValue = RepeatIntervalDefaults.DEFAULT_VALUE
+        var repeatIntervalUnit = RepeatIntervalDefaults.DEFAULT_UNIT
 
+        val halfHourIntervalMatch = everyHalfHourRegex.find(working)
+        val quarterHourIntervalMatch = everyQuarterHourRegex.find(working)
+        val customIntervalMatch = everyCustomIntervalRegex.find(working)
         val specificDaysMatch = everySpecificDaysRegex.find(working)
         when {
-            every2HoursRegex.containsMatchIn(working) -> {
-                repeatRule = RepeatRule.HOURLY_2
-                hints += "Every 2h"
-                working = working.replace(every2HoursRegex, " ")
+            halfHourIntervalMatch != null -> {
+                repeatRule = RepeatRule.CUSTOM_INTERVAL
+                repeatIntervalValue = 30
+                repeatIntervalUnit = RepeatIntervalUnit.MINUTES
+                hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                working = working.replaceRange(halfHourIntervalMatch.range, " ")
+            }
+            quarterHourIntervalMatch != null -> {
+                repeatRule = RepeatRule.CUSTOM_INTERVAL
+                repeatIntervalValue = 15
+                repeatIntervalUnit = RepeatIntervalUnit.MINUTES
+                hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                working = working.replaceRange(quarterHourIntervalMatch.range, " ")
+            }
+            customIntervalMatch != null -> {
+                val parsedValue = parseIntervalNumber(customIntervalMatch.groupValues[1])
+                val parsedUnit = parseIntervalUnit(customIntervalMatch.groupValues[2])
+                if (parsedValue != null && parsedUnit != null) {
+                    repeatRule = RepeatRule.CUSTOM_INTERVAL
+                    repeatIntervalValue = parsedValue
+                    repeatIntervalUnit = parsedUnit
+                    hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                    working = working.replaceRange(customIntervalMatch.range, " ")
+                }
+            }
+            hourlyRegex.containsMatchIn(working) -> {
+                repeatRule = RepeatRule.CUSTOM_INTERVAL
+                repeatIntervalValue = 1
+                repeatIntervalUnit = RepeatIntervalUnit.HOURS
+                hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                working = working.replace(hourlyRegex, " ")
+            }
+            everyMinuteRegex.containsMatchIn(working) -> {
+                repeatRule = RepeatRule.CUSTOM_INTERVAL
+                repeatIntervalValue = 1
+                repeatIntervalUnit = RepeatIntervalUnit.MINUTES
+                hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                working = working.replace(everyMinuteRegex, " ")
+            }
+            biweeklyRegex.containsMatchIn(working) -> {
+                repeatRule = RepeatRule.CUSTOM_INTERVAL
+                repeatIntervalValue = 2
+                repeatIntervalUnit = RepeatIntervalUnit.WEEKS
+                hints += RepeatIntervalDefaults.formatCompact(repeatIntervalValue, repeatIntervalUnit)
+                working = working.replace(biweeklyRegex, " ")
             }
             everyWeekdayRegex.containsMatchIn(working) -> {
                 repeatRule = RepeatRule.WEEKDAYS
@@ -464,6 +526,12 @@ object NaturalLanguageParser {
                 repeatRule == RepeatRule.HOURLY_2 -> {
                     now.plusHours(2).withNano(0)
                 }
+                repeatRule == RepeatRule.CUSTOM_INTERVAL && repeatIntervalUnit == RepeatIntervalUnit.MINUTES -> {
+                    now.plusMinutes(repeatIntervalValue.toLong()).withNano(0)
+                }
+                repeatRule == RepeatRule.CUSTOM_INTERVAL && repeatIntervalUnit == RepeatIntervalUnit.HOURS -> {
+                    now.plusHours(repeatIntervalValue.toLong()).withNano(0)
+                }
                 else -> nextDefaultTime(now)
             }
         }
@@ -490,7 +558,9 @@ object NaturalLanguageParser {
             requiredSteps = requiredSteps,
             repeatRule = repeatRule,
             detectedHints = hints,
-            customDays = customDays
+            customDays = customDays,
+            repeatIntervalValue = repeatIntervalValue,
+            repeatIntervalUnit = repeatIntervalUnit
         )
     }
 
@@ -521,6 +591,45 @@ object NaturalLanguageParser {
     private fun parseClampedLong(digits: String, min: Long, max: Long): Long {
         val parsed = digits.toLongOrNull() ?: return max
         return parsed.coerceIn(min, max)
+    }
+
+    private fun parseIntervalNumber(rawToken: String): Int? {
+        val normalized = rawToken.trim().lowercase().replace(Regex("""[-\s]+"""), "")
+        if (normalized.all { it.isDigit() }) {
+            return parseClampedLong(
+                normalized,
+                RepeatIntervalDefaults.MIN_VALUE.toLong(),
+                RepeatIntervalDefaults.MAX_VALUE.toLong()
+            ).toInt()
+        }
+        return when (normalized) {
+            "one" -> 1
+            "two", "other" -> 2
+            "three" -> 3
+            "four" -> 4
+            "five" -> 5
+            "six" -> 6
+            "seven" -> 7
+            "eight" -> 8
+            "nine" -> 9
+            "ten" -> 10
+            "eleven" -> 11
+            "twelve" -> 12
+            "fifteen" -> 15
+            "twenty" -> 20
+            "thirty" -> 30
+            "fortyfive" -> 45
+            "sixty" -> 60
+            else -> null
+        }
+    }
+
+    private fun parseIntervalUnit(rawUnit: String): RepeatIntervalUnit? = when (rawUnit.trim().lowercase()) {
+        "m", "min", "mins", "minute", "minutes" -> RepeatIntervalUnit.MINUTES
+        "h", "hr", "hrs", "hour", "hours" -> RepeatIntervalUnit.HOURS
+        "d", "day", "days" -> RepeatIntervalUnit.DAYS
+        "w", "wk", "wks", "week", "weeks" -> RepeatIntervalUnit.WEEKS
+        else -> null
     }
 
     private fun extractClockTime(match: MatchResult, partOfDay: PartOfDay?): LocalTime? {
