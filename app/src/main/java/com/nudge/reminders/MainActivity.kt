@@ -83,9 +83,12 @@ class MainActivity : ComponentActivity() {
     private val nfcStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == NfcAdapter.ACTION_ADAPTER_STATE_CHANGED) {
-                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF)
+                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, -1)
                 nfcSupported = NfcHelper.isSupported(this@MainActivity)
-                nfcEnabled = state == NfcAdapter.STATE_ON
+                nfcEnabled = NfcHelper.resolveAdapterEnabledState(
+                    adapterState = state,
+                    fallbackEnabled = NfcHelper.isEnabled(this@MainActivity)
+                )
                 updateNfcForegroundDispatch()
             }
         }
@@ -453,14 +456,17 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         if (!isNfcReceiverRegistered) {
+            // ACTION_ADAPTER_STATE_CHANGED is a protected broadcast emitted by com.android.nfc (AID_NFC),
+            // so RECEIVER_EXPORTED is required on Android 14+ to receive live adapter state changes.
             ContextCompat.registerReceiver(
                 this,
                 nfcStateReceiver,
                 IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED),
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_EXPORTED
             )
             isNfcReceiverRegistered = true
         }
+        refreshNfcStates()
         val currentStepId = activeStepReminderId
         if (currentStepId != null && viewModel.proofReminderId.value == currentStepId) {
             val active = viewModel.reminders.value.firstOrNull { it.id == currentStepId }
@@ -480,6 +486,14 @@ class MainActivity : ComponentActivity() {
         refreshPermissionStates()
         refreshNfcStates()
         updateNfcForegroundDispatch()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            refreshNfcStates()
+            updateNfcForegroundDispatch()
+        }
     }
 
     override fun onPause() {

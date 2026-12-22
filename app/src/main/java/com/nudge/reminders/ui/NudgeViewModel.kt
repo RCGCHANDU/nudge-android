@@ -470,8 +470,8 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteReminder(reminderId: String) {
         val snapshot = repo.getById(reminderId)
-        AlarmScheduler.cancel(getApplication(), reminderId)
         repo.delete(reminderId)
+        AlarmScheduler.cancel(getApplication(), reminderId)
         refreshWidgets()
         if (_proofReminderId.value == reminderId) {
             _proofReminderId.value = null
@@ -514,8 +514,8 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
             }
             is UndoAction.UndoComplete -> {
                 if (action.spawnedNextId != null) {
-                    AlarmScheduler.cancel(getApplication(), action.spawnedNextId)
                     repo.delete(action.spawnedNextId)
+                    AlarmScheduler.cancel(getApplication(), action.spawnedNextId)
                 }
                 repo.upsert(action.previousSnapshot)
                 if (!action.previousSnapshot.isCompleted && action.previousSnapshot.triggerAtMillis > now) {

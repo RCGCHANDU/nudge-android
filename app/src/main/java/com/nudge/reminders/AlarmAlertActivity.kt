@@ -2,6 +2,7 @@ package com.nudge.reminders
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import com.nudge.reminders.alarm.AlarmReceiver
 import com.nudge.reminders.alarm.AlarmScheduler
 import com.nudge.reminders.alarm.NotificationChannels
 import com.nudge.reminders.data.ProofPhotoStore
@@ -135,8 +137,12 @@ class AlarmAlertActivity : ComponentActivity() {
     private val nfcStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == NfcAdapter.ACTION_ADAPTER_STATE_CHANGED) {
-                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF)
-                nfcEnabled = state == NfcAdapter.STATE_ON
+                val state = intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, -1)
+                nfcSupported = NfcHelper.isSupported(this@AlarmAlertActivity)
+                nfcEnabled = NfcHelper.resolveAdapterEnabledState(
+                    adapterState = state,
+                    fallbackEnabled = NfcHelper.isEnabled(this@AlarmAlertActivity)
+                )
                 updateNfcForegroundDispatch()
             }
         }
@@ -248,6 +254,14 @@ class AlarmAlertActivity : ComponentActivity() {
         reminderState = loaded
         nfcSupported = NfcHelper.isSupported(this)
         nfcEnabled = NfcHelper.isEnabled(this)
+
+        if (!isTestMode && shouldRing) {
+            silenceOverlappingNotificationIfNeeded(
+                reminder = loaded,
+                fromAudibleIntentExtra = savedInstanceState == null &&
+                    intent.getBooleanExtra(AlarmScheduler.EXTRA_FROM_AUDIBLE_NOTIFICATION, false)
+            )
+        }
 
         stepTracker = StepTracker(this) { deltaCount, fallback ->
             val totalSteps = baseStepCount + deltaCount
@@ -521,17 +535,30 @@ class AlarmAlertActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        nfcSupported = NfcHelper.isSupported(this)
         if (!nfcReceiverRegistered && nfcSupported) {
+            // ACTION_ADAPTER_STATE_CHANGED is a protected broadcast emitted by com.android.nfc (AID_NFC),
+            // so RECEIVER_EXPORTED is required on Android 14+ to receive live adapter state changes.
             ContextCompat.registerReceiver(
                 this,
                 nfcStateReceiver,
                 IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED),
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_EXPORTED
             )
             nfcReceiverRegistered = true
         }
+        nfcEnabled = NfcHelper.isEnabled(this)
         if (reminderState?.proofType == ProofType.STEPS && !isFinishing) {
             startStepTrackingWithPermission()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            nfcSupported = NfcHelper.isSupported(this)
+            nfcEnabled = NfcHelper.isEnabled(this)
+            updateNfcForegroundDispatch()
         }
     }
 
@@ -590,10 +617,18 @@ class AlarmAlertActivity : ComponentActivity() {
         val newReminderId = intent.getStringExtra(AlarmScheduler.EXTRA_REMINDER_ID) ?: return
         val newTestMode = intent.getBooleanExtra(AlarmScheduler.EXTRA_TEST_MODE, false)
         val newShouldRing = intent.getBooleanExtra(AlarmScheduler.EXTRA_SHOULD_RING, newTestMode)
+        val newFromAudible = intent.getBooleanExtra(AlarmScheduler.EXTRA_FROM_AUDIBLE_NOTIFICATION, false)
         val loaded = repo.getById(newReminderId) ?: return
         if (loaded.isCompleted && !newTestMode) return
 
         setIntent(intent)
+
+        if (!newTestMode && newShouldRing) {
+            silenceOverlappingNotificationIfNeeded(
+                reminder = loaded,
+                fromAudibleIntentExtra = newFromAudible
+            )
+        }
 
         val currentId = reminderState?.id
         if (currentId == loaded.id && isTestMode == newTestMode) {
@@ -643,6 +678,26 @@ class AlarmAlertActivity : ComponentActivity() {
             }
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun silenceOverlappingNotificationIfNeeded(
+        reminder: Reminder,
+        fromAudibleIntentExtra: Boolean
+    ) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notificationId = NotificationChannels.notificationIdFor(reminder.id)
+        val activeChannelId = runCatching {
+            manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification?.channelId
+        }.getOrNull()
+        val shouldSilence = activeChannelId == NotificationChannels.CHANNEL_URGENT_FALLBACK ||
+            (activeChannelId == null && fromAudibleIntentExtra)
+        if (shouldSilence) {
+            AlarmReceiver.postSilentOngoingReplacement(
+                context = this,
+                reminder = reminder,
+                settings = settingsRepo.current()
+            )
         }
     }
 

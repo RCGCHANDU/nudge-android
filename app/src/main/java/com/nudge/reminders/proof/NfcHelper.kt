@@ -15,6 +15,18 @@ object NfcHelper {
 
     fun isEnabled(context: Context): Boolean = NfcAdapter.getDefaultAdapter(context)?.isEnabled == true
 
+    /**
+     * Maps [NfcAdapter.EXTRA_ADAPTER_STATE] values from [NfcAdapter.ACTION_ADAPTER_STATE_CHANGED]
+     * to a live boolean enabled state, falling back to [fallbackEnabled] for unrecognized values.
+     */
+    fun resolveAdapterEnabledState(adapterState: Int, fallbackEnabled: Boolean): Boolean = when (adapterState) {
+        NfcAdapter.STATE_ON -> true
+        NfcAdapter.STATE_OFF,
+        NfcAdapter.STATE_TURNING_OFF,
+        NfcAdapter.STATE_TURNING_ON -> false
+        else -> fallbackEnabled
+    }
+
     fun enableForegroundDispatch(activity: Activity) {
         val adapter = NfcAdapter.getDefaultAdapter(activity) ?: return
         if (!adapter.isEnabled) return
