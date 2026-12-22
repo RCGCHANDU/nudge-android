@@ -996,4 +996,50 @@ class EscalationEngineTest {
         assertEquals(RepeatRule.NONE, planChain.reopened.repeatRule)
         assertEquals(0, planChain.reopened.streakCount)
     }
+
+    @Test
+    fun shouldConfirmEarlyCompletionTargetsOnlyActiveUpcomingDates() {
+        val now = ZonedDateTime.of(2026, 12, 22, 14, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val earlierToday = ZonedDateTime.of(2026, 12, 22, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val laterToday = ZonedDateTime.of(2026, 12, 22, 23, 59, 0, 0, zone).toInstant().toEpochMilli()
+        val tomorrowStart = ZonedDateTime.of(2026, 12, 23, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextWeek = ZonedDateTime.of(2026, 12, 27, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertFalse(
+            EscalationEngine.shouldConfirmEarlyCompletion(
+                Reminder(id = "1", title = "Past", triggerAtMillis = earlierToday),
+                nowMillis = now,
+                zoneId = zone
+            )
+        )
+        assertFalse(
+            EscalationEngine.shouldConfirmEarlyCompletion(
+                Reminder(id = "2", title = "Later today", triggerAtMillis = laterToday),
+                nowMillis = now,
+                zoneId = zone
+            )
+        )
+        assertTrue(
+            EscalationEngine.shouldConfirmEarlyCompletion(
+                Reminder(id = "3", title = "Tomorrow", triggerAtMillis = tomorrowStart),
+                nowMillis = now,
+                zoneId = zone
+            )
+        )
+        assertTrue(
+            EscalationEngine.shouldConfirmEarlyCompletion(
+                Reminder(id = "4", title = "Take vitamin D", triggerAtMillis = nextWeek),
+                nowMillis = now,
+                zoneId = zone
+            )
+        )
+        // Already completed items on the Done tab never prompt for early completion
+        assertFalse(
+            EscalationEngine.shouldConfirmEarlyCompletion(
+                Reminder(id = "5", title = "Done future", triggerAtMillis = nextWeek, isCompleted = true),
+                nowMillis = now,
+                zoneId = zone
+            )
+        )
+    }
 }

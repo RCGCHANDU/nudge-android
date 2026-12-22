@@ -162,6 +162,7 @@ fun HomeScreen(
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showDraftDateTimePicker by remember { mutableStateOf(false) }
     var showClearDoneConfirm by remember { mutableStateOf(false) }
+    var confirmEarlyCompleteId by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(resumeTick) {
         nowMillis = System.currentTimeMillis()
@@ -188,12 +189,11 @@ fun HomeScreen(
     }
 
     val zoneId = ZoneId.systemDefault()
-    val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
     val allTodayList = reminders.filter { r ->
-        !r.isCompleted && !Instant.ofEpochMilli(r.triggerAtMillis).atZone(zoneId).toLocalDate().isAfter(today)
+        !r.isCompleted && !EscalationEngine.shouldConfirmEarlyCompletion(r, nowMillis, zoneId)
     }
     val allUpcomingList = reminders.filter { r ->
-        !r.isCompleted && Instant.ofEpochMilli(r.triggerAtMillis).atZone(zoneId).toLocalDate().isAfter(today)
+        EscalationEngine.shouldConfirmEarlyCompletion(r, nowMillis, zoneId)
     }
     val allDoneList = reminders.filter { it.isCompleted }
     val sevenDaysAgoMillis = nowMillis - 7L * 24L * 60L * 60L * 1000L
@@ -399,7 +399,13 @@ fun HomeScreen(
                         ReminderCard(
                             reminder = reminder,
                             nowMillis = nowMillis,
-                            onCheckTapped = { viewModel.onCheckTapped(reminder) },
+                            onCheckTapped = {
+                                if (EscalationEngine.shouldConfirmEarlyCompletion(reminder, nowMillis, zoneId)) {
+                                    confirmEarlyCompleteId = reminder.id
+                                } else {
+                                    viewModel.onCheckTapped(reminder)
+                                }
+                            },
                             onCardTapped = { viewModel.openDetail(reminder.id) }
                         )
                     }
@@ -442,6 +448,49 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearDoneConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val confirmEarlyReminder = confirmEarlyCompleteId?.let { id ->
+        reminders.firstOrNull { it.id == id && !it.isCompleted }
+    }
+    LaunchedEffect(confirmEarlyCompleteId, confirmEarlyReminder) {
+        if (confirmEarlyCompleteId != null && confirmEarlyReminder == null) {
+            confirmEarlyCompleteId = null
+        }
+    }
+    if (confirmEarlyReminder != null) {
+        AlertDialog(
+            onDismissRequest = { confirmEarlyCompleteId = null },
+            title = { Text("Mark “${confirmEarlyReminder.title}” as done early?") },
+            text = {
+                val scheduledLabel = formatTriggerTime(confirmEarlyReminder.triggerAtMillis, nowMillis)
+                Text(
+                    when {
+                        confirmEarlyReminder.proofType != ProofType.NONE ->
+                            "Scheduled for $scheduledLabel. You'll still complete your ${confirmEarlyReminder.proofType.label.lowercase()} proof to finish it."
+                        confirmEarlyReminder.repeatRule != RepeatRule.NONE ->
+                            "Scheduled for $scheduledLabel. Marking it done early will schedule the next occurrence."
+                        else ->
+                            "Scheduled for $scheduledLabel. Marking it done early will cancel its upcoming alarm."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmEarlyCompleteId = null
+                        viewModel.onCheckTapped(confirmEarlyReminder)
+                    }
+                ) {
+                    Text("Mark done")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEarlyCompleteId = null }) {
                     Text("Cancel")
                 }
             }

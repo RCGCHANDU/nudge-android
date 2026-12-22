@@ -68,6 +68,21 @@ object EscalationEngine {
             (reminder.snoozeCount >= 2 || reminder.escalationStage >= STAGE_FOLLOW_UP)
     }
 
+    /**
+     * Returns true when tapping the check circle on [reminder] should prompt for early-completion
+     * confirmation: active reminders scheduled for a future calendar date (Upcoming tab).
+     */
+    fun shouldConfirmEarlyCompletion(
+        reminder: Reminder,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Boolean {
+        if (reminder.isCompleted) return false
+        val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
+        val triggerDate = Instant.ofEpochMilli(reminder.triggerAtMillis).atZone(zoneId).toLocalDate()
+        return triggerDate.isAfter(today)
+    }
+
     fun nextRecurrenceMillis(
         currentTriggerMillis: Long,
         rule: RepeatRule,
