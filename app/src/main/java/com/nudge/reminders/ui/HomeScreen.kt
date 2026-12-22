@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.LocalFireDepartment
@@ -104,6 +105,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.nudge.reminders.domain.EscalationEngine
+import com.nudge.reminders.model.NoteProofDefaults
 import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
@@ -142,6 +144,7 @@ fun HomeScreen(
     onTestReminderNow: (Reminder) -> Unit,
     onTakeProofPhoto: (Reminder) -> Unit,
     onConfirmProofPhoto: (Reminder) -> Unit,
+    onConfirmProofNote: (Reminder, String) -> Unit = { _, _ -> },
     onOverrideProof: (Reminder, String) -> Unit,
     onCloseProofDialog: () -> Unit = viewModel::closeProofDialog
 ) {
@@ -534,6 +537,7 @@ fun HomeScreen(
                 },
                 onUpdateUrgency = { viewModel.updateUrgency(detailReminder.id, it) },
                 onUpdateProof = { viewModel.updateProofType(detailReminder.id, it) },
+                onUpdateProofNotePrompt = { viewModel.updateProofNotePrompt(detailReminder.id, it) },
                 onUpdateRequiredSteps = { viewModel.updateRequiredSteps(detailReminder.id, it) },
                 onToggleEscalation = { viewModel.toggleEscalation(detailReminder.id) },
                 onStartNfcPairing = { viewModel.startNfcPairing(detailReminder.id) },
@@ -567,6 +571,7 @@ fun HomeScreen(
                 nfcMismatchMessage = nfcMismatchMessage,
                 onTakePhotoClick = { onTakeProofPhoto(proofReminder) },
                 onConfirmPhotoClick = { onConfirmProofPhoto(proofReminder) },
+                onConfirmNoteClick = { note -> onConfirmProofNote(proofReminder, note) },
                 onOverrideDismiss = { reason -> onOverrideProof(proofReminder, reason) },
                 onCancel = onCloseProofDialog,
                 scrollable = true
@@ -1188,6 +1193,7 @@ private fun ReminderDetailSheet(
     onUpdateCustomInterval: (Int, RepeatIntervalUnit) -> Unit,
     onUpdateUrgency: (UrgencyLevel) -> Unit,
     onUpdateProof: (ProofType) -> Unit,
+    onUpdateProofNotePrompt: (String) -> Unit,
     onUpdateRequiredSteps: (Int) -> Unit,
     onToggleEscalation: () -> Unit,
     onStartNfcPairing: () -> Unit,
@@ -1203,6 +1209,8 @@ private fun ReminderDetailSheet(
     var titleDraft by rememberSaveable(reminder.id) { mutableStateOf(reminder.title) }
     var noteDraft by rememberSaveable(reminder.id) { mutableStateOf(reminder.note) }
     var lastSyncedNote by remember(reminder.id) { mutableStateOf(reminder.note) }
+    var proofPromptDraft by rememberSaveable(reminder.id) { mutableStateOf(reminder.proofNotePrompt) }
+    var lastSyncedProofPrompt by remember(reminder.id) { mutableStateOf(reminder.proofNotePrompt) }
     var newStepText by rememberSaveable(reminder.id) { mutableStateOf("") }
     var showDateTimePicker by remember(reminder.id) { mutableStateOf(false) }
 
@@ -1219,13 +1227,26 @@ private fun ReminderDetailSheet(
         lastSyncedNote = reminder.note
     }
 
+    LaunchedEffect(reminder.proofNotePrompt) {
+        if (proofPromptDraft == lastSyncedProofPrompt) {
+            proofPromptDraft = reminder.proofNotePrompt
+        }
+        lastSyncedProofPrompt = reminder.proofNotePrompt
+    }
+
     val latestNoteDraft by rememberUpdatedState(noteDraft)
     val latestSavedNote by rememberUpdatedState(reminder.note)
     val latestOnUpdateNote by rememberUpdatedState(onUpdateNote)
+    val latestProofPromptDraft by rememberUpdatedState(proofPromptDraft)
+    val latestSavedProofPrompt by rememberUpdatedState(reminder.proofNotePrompt)
+    val latestOnUpdateProofPrompt by rememberUpdatedState(onUpdateProofNotePrompt)
     DisposableEffect(reminder.id) {
         onDispose {
             if (latestNoteDraft.trim() != latestSavedNote) {
                 latestOnUpdateNote(latestNoteDraft)
+            }
+            if (latestProofPromptDraft.trim() != latestSavedProofPrompt) {
+                latestOnUpdateProofPrompt(latestProofPromptDraft)
             }
         }
     }
@@ -1383,6 +1404,45 @@ private fun ReminderDetailSheet(
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+        }
+
+        // Saved proof log note for completed reminders
+        val savedProofLog = reminder.lastProofNote
+        if (reminder.isCompleted && !savedProofLog.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EditNote,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Proof log",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Text(
+                        text = savedProofLog,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                 }
             }
@@ -1655,6 +1715,56 @@ private fun ReminderDetailSheet(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = "Increase steps by 5"
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (reminder.proofType == ProofType.NOTE) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Note prompt (optional)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = proofPromptDraft,
+                        onValueChange = { raw ->
+                            if (raw.length <= NoteProofDefaults.MAX_PROMPT_LENGTH) {
+                                proofPromptDraft = raw
+                            }
+                        },
+                        placeholder = { Text(NoteProofDefaults.DEFAULT_PROMPT) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { onUpdateProofNotePrompt(proofPromptDraft) }
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (proofPromptDraft.trim() != reminder.proofNotePrompt) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { onUpdateProofNotePrompt(proofPromptDraft) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                            ) {
+                                Text("Save prompt")
+                            }
                         }
                     }
                 }
@@ -2062,6 +2172,7 @@ private fun proofIcon(type: ProofType): ImageVector = when (type) {
     ProofType.PHOTO -> Icons.Rounded.CameraAlt
     ProofType.STEPS -> Icons.Rounded.DirectionsWalk
     ProofType.NFC -> Icons.Rounded.Nfc
+    ProofType.NOTE -> Icons.Rounded.EditNote
     ProofType.NONE -> Icons.Rounded.CheckCircleOutline
 }
 

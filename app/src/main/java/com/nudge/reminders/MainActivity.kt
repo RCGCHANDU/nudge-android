@@ -428,6 +428,11 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+                        onConfirmProofNote = { reminder, note ->
+                            clearCapturedPhoto(deleteFile = !savingProofPhoto)
+                            nfcMismatchMessage = null
+                            viewModel.completeReminder(reminder.id, proofNote = note)
+                        },
                         onOverrideProof = { reminder, reason ->
                             clearCapturedPhoto(deleteFile = !savingProofPhoto)
                             nfcMismatchMessage = null

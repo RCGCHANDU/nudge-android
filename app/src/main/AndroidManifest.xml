@@ -50,6 +50,7 @@
             android:showOnLockScreen="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Nudge" />
 
         <receiver

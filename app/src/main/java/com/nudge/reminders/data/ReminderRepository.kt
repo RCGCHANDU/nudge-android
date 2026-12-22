@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.UserManager
 import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.model.MicroStep
+import com.nudge.reminders.model.NoteProofDefaults
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import com.nudge.reminders.model.RepeatIntervalDefaults
@@ -616,6 +617,7 @@ class ReminderRepository private constructor(context: Context) {
         put("proofType", r.proofType.name)
         put("requiredSteps", r.requiredSteps)
         if (r.nfcTagId != null) put("nfcTagId", r.nfcTagId) else put("nfcTagId", JSONObject.NULL)
+        put("proofNotePrompt", r.proofNotePrompt.trim().take(NoteProofDefaults.MAX_PROMPT_LENGTH))
         put("repeatRule", r.repeatRule.name)
         put("repeatIntervalValue", r.repeatIntervalValue.coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE))
         put("repeatIntervalUnit", r.repeatIntervalUnit.name)
@@ -692,6 +694,11 @@ class ReminderRepository private constructor(context: Context) {
             }
         }
         val note = if (o.isNull("note")) "" else o.optString("note", "")
+        val proofNotePrompt = if (o.isNull("proofNotePrompt")) {
+            ""
+        } else {
+            o.optString("proofNotePrompt", "").trim().take(NoteProofDefaults.MAX_PROMPT_LENGTH)
+        }
         val streakCount = o.optInt("streakCount", 0).coerceAtLeast(0)
         val bestStreak = maxOf(o.optInt("bestStreak", 0).coerceAtLeast(0), streakCount)
         val proofPhotoPath = if (o.isNull("proofPhotoPath")) {
@@ -729,6 +736,7 @@ class ReminderRepository private constructor(context: Context) {
             proofType = enumValueOrDefault(o.optString("proofType"), ProofType.NONE),
             requiredSteps = o.optInt("requiredSteps", 15).coerceIn(5, 500),
             nfcTagId = if (o.isNull("nfcTagId")) null else o.optString("nfcTagId").takeIf { it.isNotBlank() },
+            proofNotePrompt = proofNotePrompt,
             repeatRule = repeatRule,
             escalationEnabled = o.optBoolean("escalationEnabled", true),
             escalationStage = o.optInt("escalationStage", 0).coerceIn(0, 2),

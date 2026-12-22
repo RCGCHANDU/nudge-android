@@ -1,6 +1,7 @@
 package com.nudge.reminders.domain
 
 import com.nudge.reminders.model.MicroStep
+import com.nudge.reminders.model.NoteProofDefaults
 import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
@@ -1041,5 +1042,61 @@ class EscalationEngineTest {
                 zoneId = zone
             )
         )
+    }
+
+    @Test
+    fun noteProofValidationDefaultsAndEscalationRulesWorkCleanly() {
+        assertFalse(NoteProofDefaults.isValidNote(""))
+        assertFalse(NoteProofDefaults.isValidNote("     "))
+        assertFalse(NoteProofDefaults.isValidNote("abcd"))
+        assertFalse(NoteProofDefaults.isValidNote("  abcd  "))
+        assertTrue(NoteProofDefaults.isValidNote("abcde"))
+        assertTrue(NoteProofDefaults.isValidNote("  Done!  "))
+
+        assertEquals("Finished chapter 3", NoteProofDefaults.normalizeNote("  Finished chapter 3  "))
+        assertEquals(
+            NoteProofDefaults.MAX_LENGTH,
+            NoteProofDefaults.normalizeNote("a".repeat(NoteProofDefaults.MAX_LENGTH + 50)).length
+        )
+
+        assertEquals(NoteProofDefaults.DEFAULT_PROMPT, NoteProofDefaults.effectivePrompt(""))
+        assertEquals(NoteProofDefaults.DEFAULT_PROMPT, NoteProofDefaults.effectivePrompt("   "))
+        assertEquals("What's your top priority?", NoteProofDefaults.effectivePrompt("  What's your top priority?  "))
+
+        assertEquals(EscalationEngine.STAGE_FOLLOW_UP, EscalationEngine.initialStage(UrgencyLevel.CALM, ProofType.NOTE))
+        assertEquals(EscalationEngine.STAGE_URGENT_ALERT, EscalationEngine.initialStage(UrgencyLevel.URGENT, ProofType.NOTE))
+        assertTrue(EscalationEngine.shouldLaunchFullScreen(0, UrgencyLevel.URGENT, ProofType.NOTE))
+
+        // Editing proofNotePrompt on a spawned next occurrence treats it as touched on reopen
+        val now = ZonedDateTime.of(2026, 12, 22, 21, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val orig = Reminder(
+            id = "n-1",
+            title = "Reflect",
+            triggerAtMillis = now + 3_600_000L,
+            repeatRule = RepeatRule.DAILY,
+            proofType = ProofType.NOTE,
+            isCompleted = true,
+            completedAtMillis = now - 1_000L,
+            streakCount = 1,
+            bestStreak = 1,
+            spawnedNextId = "n-2",
+            preCompleteStreakCount = 0,
+            preCompleteBestStreak = 0
+        )
+        val editedPromptNext = Reminder(
+            id = "n-2",
+            title = "Reflect",
+            triggerAtMillis = now + 90_000_000L,
+            repeatRule = RepeatRule.DAILY,
+            proofType = ProofType.NOTE,
+            proofNotePrompt = "Write 1 win from today",
+            isCompleted = false,
+            createdAtMillis = now - 1_000L,
+            streakCount = 1,
+            bestStreak = 1
+        )
+        val plan = EscalationEngine.planReopen(orig, listOf(orig, editedPromptNext), nowMillis = now)!!
+        assertNull(plan.removedSpawnedId)
+        assertEquals(RepeatRule.NONE, plan.reopened.repeatRule)
     }
 }

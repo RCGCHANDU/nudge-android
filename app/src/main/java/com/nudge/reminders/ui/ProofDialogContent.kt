@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.Refresh
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.nudge.reminders.model.MicroStep
+import com.nudge.reminders.model.NoteProofDefaults
 import com.nudge.reminders.model.ProofType
 import com.nudge.reminders.model.Reminder
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +87,7 @@ fun ProofChallengeCard(
     nfcMismatchMessage: String?,
     onTakePhotoClick: () -> Unit,
     onConfirmPhotoClick: () -> Unit,
+    onConfirmNoteClick: (note: String) -> Unit = {},
     onOverrideDismiss: (reason: String) -> Unit,
     onCancel: (() -> Unit)? = null,
     scrollable: Boolean = true
@@ -130,6 +133,11 @@ fun ProofChallengeCard(
                         nfcSupported = nfcSupported,
                         nfcEnabled = nfcEnabled,
                         mismatchMessage = nfcMismatchMessage
+                    )
+                    ProofType.NOTE -> NoteProofSection(
+                        reminderId = reminder.id,
+                        customPrompt = reminder.proofNotePrompt,
+                        onConfirmNoteClick = onConfirmNoteClick
                     )
                     ProofType.NONE -> Unit
                 }
@@ -553,6 +561,74 @@ private fun NfcProofSection(
             color = MaterialTheme.colorScheme.error,
             textAlign = TextAlign.Center
         )
+    }
+}
+
+@Composable
+private fun NoteProofSection(
+    reminderId: String,
+    customPrompt: String,
+    onConfirmNoteClick: (String) -> Unit
+) {
+    var noteText by rememberSaveable(reminderId) { mutableStateOf("") }
+    val normalized = NoteProofDefaults.normalizeNote(noteText)
+    val isReady = NoteProofDefaults.isValidNote(noteText)
+    val prompt = NoteProofDefaults.effectivePrompt(customPrompt)
+
+    Icon(
+        imageVector = Icons.Rounded.EditNote,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(34.dp)
+    )
+    Text(
+        text = "Write a short note",
+        style = MaterialTheme.typography.titleLarge
+    )
+    Text(
+        text = prompt,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center
+    )
+    OutlinedTextField(
+        value = noteText,
+        onValueChange = { raw ->
+            if (raw.length <= NoteProofDefaults.MAX_LENGTH) {
+                noteText = raw
+            }
+        },
+        placeholder = { Text(prompt) },
+        minLines = 2,
+        maxLines = 4,
+        supportingText = {
+            Text(
+                if (isReady) {
+                    "${normalized.length} characters — ready to log"
+                } else {
+                    "${normalized.length}/${NoteProofDefaults.MIN_LENGTH} characters minimum"
+                }
+            )
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(
+            onDone = {
+                if (isReady) {
+                    onConfirmNoteClick(normalized)
+                }
+            }
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    )
+    Button(
+        onClick = { onConfirmNoteClick(normalized) },
+        enabled = isReady,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("Confirm & mark done")
     }
 }
 

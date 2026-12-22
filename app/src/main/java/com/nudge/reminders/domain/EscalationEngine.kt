@@ -447,7 +447,8 @@ object EscalationEngine {
             candidate.repeatIntervalValue == completedParent.repeatIntervalValue &&
             candidate.repeatIntervalUnit == completedParent.repeatIntervalUnit &&
             candidate.urgency == completedParent.urgency &&
-            candidate.proofType == completedParent.proofType
+            candidate.proofType == completedParent.proofType &&
+            candidate.proofNotePrompt == completedParent.proofNotePrompt
     }
 
     fun isInQuietHours(dateTime: ZonedDateTime, settings: NudgeSettings): Boolean {

@@ -492,4 +492,41 @@ class NaturalLanguageParserTest {
         assertEquals("Stretch", capitalized.title)
         assertEquals(RepeatRule.DAILY, capitalized.repeatRule)
     }
+
+    @Test
+    fun parsesExplicitNoteProofPhrasesWithoutHijackingOrdinaryWords() {
+        val withNoteProof = NaturalLanguageParser.parse("Finish report at 6pm with note proof", fixedNow)
+        assertEquals("Finish report", withNoteProof.title)
+        assertEquals(ProofType.NOTE, withNoteProof.proofType)
+        assertTrue(withNoteProof.detectedHints.contains("Note proof"))
+
+        val typeProof = NaturalLanguageParser.parse("Journal tonight type proof", fixedNow)
+        assertEquals("Journal", typeProof.title)
+        assertEquals(ProofType.NOTE, typeProof.proofType)
+
+        val withTypeProof = NaturalLanguageParser.parse("Daily reflection at 9pm with type proof", fixedNow)
+        assertEquals("Daily reflection", withTypeProof.title)
+        assertEquals(ProofType.NOTE, withTypeProof.proofType)
+
+        val noteProof = NaturalLanguageParser.parse("Wrap up work at 5pm note proof", fixedNow)
+        assertEquals("Wrap up work", noteProof.title)
+        assertEquals(ProofType.NOTE, noteProof.proofType)
+
+        val proofNote = NaturalLanguageParser.parse("Study chapter 4 at 4pm with a proof note", fixedNow)
+        assertEquals("Study chapter 4", proofNote.title)
+        assertEquals(ProofType.NOTE, proofNote.proofType)
+
+        // Ordinary uses of "note", "notes", "type" must NOT trigger Note proof
+        val writeNote = NaturalLanguageParser.parse("Write a note to mom at 5pm", fixedNow)
+        assertEquals("Write a note to mom", writeNote.title)
+        assertEquals(ProofType.NONE, writeNote.proofType)
+
+        val checkNotes = NaturalLanguageParser.parse("Check meeting notes at 3pm", fixedNow)
+        assertEquals("Check meeting notes", checkNotes.title)
+        assertEquals(ProofType.NONE, checkNotes.proofType)
+
+        val typeEssay = NaturalLanguageParser.parse("Type essay at 4pm", fixedNow)
+        assertEquals("Type essay", typeEssay.title)
+        assertEquals(ProofType.NONE, typeEssay.proofType)
+    }
 }

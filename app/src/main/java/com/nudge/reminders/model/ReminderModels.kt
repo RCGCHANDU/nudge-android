@@ -11,7 +11,22 @@ enum class ProofType(val label: String) {
     NONE("No proof"),
     PHOTO("Photo"),
     STEPS("Steps"),
-    NFC("NFC tag")
+    NFC("NFC tag"),
+    NOTE("Note")
+}
+
+object NoteProofDefaults {
+    const val MIN_LENGTH = 5
+    const val MAX_LENGTH = 500
+    const val MAX_PROMPT_LENGTH = 120
+    const val DEFAULT_PROMPT = "What did you do or plan next?"
+
+    fun normalizeNote(raw: String): String = raw.trim().take(MAX_LENGTH)
+
+    fun isValidNote(raw: String): Boolean = normalizeNote(raw).length >= MIN_LENGTH
+
+    fun effectivePrompt(customPrompt: String): String =
+        customPrompt.trim().ifBlank { DEFAULT_PROMPT }
 }
 
 enum class RepeatIntervalUnit(
@@ -96,6 +111,7 @@ data class Reminder(
     val proofType: ProofType = ProofType.NONE,
     val requiredSteps: Int = 15,
     val nfcTagId: String? = null,
+    val proofNotePrompt: String = "",
     val repeatRule: RepeatRule = RepeatRule.NONE,
     val escalationEnabled: Boolean = true,
     val escalationStage: Int = 0,

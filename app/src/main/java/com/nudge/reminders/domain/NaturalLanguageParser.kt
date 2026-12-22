@@ -127,6 +127,10 @@ object NaturalLanguageParser {
         """\b(?:with\s+(?:an?\s+)?)?(?:nfc\s+tag|nfc\s+proof|tap\s+tag|scan\s+tag|tag\s+proof|nfc)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val noteProofRegex = Regex(
+        """\b(?:with\s+(?:a\s+)?(?:note|typed?\s+note|written)\s+proof|(?:with\s+)?(?:note|type|typed|typing|text|written)\s+proof|with\s+(?:a\s+)?proof\s+note)\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun parse(rawInput: String, now: ZonedDateTime = ZonedDateTime.now()): ParsedReminder {
         val input = rawInput.trim()
@@ -168,6 +172,11 @@ object NaturalLanguageParser {
                 proofType = ProofType.NFC
                 hints += "NFC proof"
                 working = working.replace(nfcRegex, " ")
+            }
+            noteProofRegex.containsMatchIn(working) -> {
+                proofType = ProofType.NOTE
+                hints += "Note proof"
+                working = working.replace(noteProofRegex, " ")
             }
             stepCountMatch != null -> {
                 val parsedCount = parseClampedLong(stepCountMatch.groupValues[1], 5L, 500L).toInt()

@@ -11,6 +11,7 @@ import com.nudge.reminders.domain.EscalationEngine
 import com.nudge.reminders.domain.NaturalLanguageParser
 import com.nudge.reminders.domain.StepBreakdownHelper
 import com.nudge.reminders.model.MicroStep
+import com.nudge.reminders.model.NoteProofDefaults
 import com.nudge.reminders.model.NudgeSettings
 import com.nudge.reminders.model.ParsedReminder
 import com.nudge.reminders.model.ProofType
@@ -750,6 +751,13 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         repo.update(reminderId) { current ->
             current.copy(proofType = proofType)
+        }
+    }
+
+    fun updateProofNotePrompt(reminderId: String, prompt: String) {
+        val cleaned = prompt.trim().take(NoteProofDefaults.MAX_PROMPT_LENGTH)
+        repo.update(reminderId) { current ->
+            if (current.proofNotePrompt == cleaned) current else current.copy(proofNotePrompt = cleaned)
         }
     }
 
