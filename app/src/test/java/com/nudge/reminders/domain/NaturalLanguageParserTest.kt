@@ -505,7 +505,8 @@ class NaturalLanguageParserTest {
         assertEquals(ProofType.NOTE, typeProof.proofType)
 
         val withTypeProof = NaturalLanguageParser.parse("Daily reflection at 9pm with type proof", fixedNow)
-        assertEquals("Daily reflection", withTypeProof.title)
+        assertEquals("Reflection", withTypeProof.title)
+        assertEquals(RepeatRule.DAILY, withTypeProof.repeatRule)
         assertEquals(ProofType.NOTE, withTypeProof.proofType)
 
         val noteProof = NaturalLanguageParser.parse("Wrap up work at 5pm note proof", fixedNow)
