@@ -413,13 +413,16 @@ class NudgeViewModel(application: Application) : AndroidViewModel(application) {
     fun onCheckTapped(reminder: Reminder) {
         if (reminder.isCompleted) {
             val oldPhotoPath = reminder.proofPhotoPath
-            val reopened = repo.reopen(reminder.id) ?: return
-            AlarmScheduler.schedule(getApplication(), reopened)
+            val result = repo.reopen(reminder.id) ?: return
+            if (result.removedSpawnedId != null) {
+                AlarmScheduler.cancel(getApplication(), result.removedSpawnedId)
+            }
+            AlarmScheduler.schedule(getApplication(), result.reopened)
             if (!oldPhotoPath.isNullOrBlank()) {
                 deleteUnreferencedProofPhotosAsync(listOf(oldPhotoPath))
             }
             refreshWidgets()
-            emitStatus("Reopened \"${reopened.title}\"")
+            emitStatus("Reopened \"${result.reopened.title}\"")
             return
         }
         if (reminder.proofType != ProofType.NONE) {

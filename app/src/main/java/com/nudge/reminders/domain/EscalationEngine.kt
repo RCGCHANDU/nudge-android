@@ -318,6 +318,123 @@ object EscalationEngine {
         return rolledStreak to rolledBest
     }
 
+    data class ReopenPlan(
+        val reopened: Reminder,
+        val removedSpawnedId: String?
+    )
+
+    /**
+     * Plans reopening a completed reminder from the Done tab.
+     * - If the completion auto-spawned a next recurring occurrence that is still untouched
+     *   (matched by [Reminder.spawnedNextId], or by exact completion-timestamp fingerprint for
+     *   legacy records), marks that extra upcoming copy for removal and restores the original
+     *   repeating reminder with its pre-completion streak.
+     * - If the spawned next occurrence was already completed, snoozed, fired, or edited,
+     *   leaves it intact and reopens this item safely without duplicating the recurring chain.
+     */
+    fun planReopen(
+        target: Reminder,
+        allReminders: List<Reminder>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ReopenPlan? {
+        if (!target.isCompleted) return null
+
+        val matchedSpawned: Reminder? = when {
+            !target.spawnedNextId.isNullOrBlank() -> allReminders.firstOrNull { other ->
+                other.id == target.spawnedNextId && other.id != target.id
+            }
+            target.repeatRule != RepeatRule.NONE && target.completedAtMillis != null -> {
+                val completedAt = target.completedAtMillis
+                allReminders.firstOrNull { other ->
+                    other.id != target.id &&
+                        !other.isCompleted &&
+                        other.repeatRule == target.repeatRule &&
+                        other.title.equals(target.title, ignoreCase = true) &&
+                        other.customDays == target.customDays &&
+                        other.repeatIntervalValue == target.repeatIntervalValue &&
+                        other.repeatIntervalUnit == target.repeatIntervalUnit &&
+                        kotlin.math.abs(other.createdAtMillis - completedAt) <= 1_000L
+                }
+            }
+            else -> null
+        }
+
+        val removedSpawnedId = matchedSpawned
+            ?.takeIf { isUntouchedSpawnedOccurrence(candidate = it, completedParent = target) }
+            ?.id
+
+        val hasRemainingRecurringSibling = target.repeatRule != RepeatRule.NONE &&
+            allReminders.any { other ->
+                other.id != target.id &&
+                    other.id != removedSpawnedId &&
+                    !other.isCompleted &&
+                    other.repeatRule == target.repeatRule &&
+                    other.title.equals(target.title, ignoreCase = true)
+            }
+
+        val (restoredStreak, restoredBestStreak) = if (
+            target.repeatRule != RepeatRule.NONE &&
+            !hasRemainingRecurringSibling &&
+            target.preCompleteStreakCount != null
+        ) {
+            val safeStreak = target.preCompleteStreakCount.coerceAtLeast(0)
+            val safeBest = (target.preCompleteBestStreak ?: target.bestStreak)
+                .coerceAtLeast(safeStreak)
+            safeStreak to safeBest
+        } else {
+            rollbackStreakOnReopen(
+                currentStreak = target.streakCount,
+                currentBestStreak = target.bestStreak,
+                repeatRule = target.repeatRule,
+                hasActiveRecurringSibling = hasRemainingRecurringSibling
+            )
+        }
+
+        val newTrigger = if (target.triggerAtMillis > nowMillis) {
+            target.triggerAtMillis
+        } else {
+            nowMillis + 30 * 60_000L
+        }
+
+        val reopened = target.copy(
+            isCompleted = false,
+            completedAtMillis = null,
+            triggerAtMillis = newTrigger,
+            repeatRule = if (hasRemainingRecurringSibling) RepeatRule.NONE else target.repeatRule,
+            customDays = if (hasRemainingRecurringSibling) emptySet() else target.customDays,
+            escalationStage = 0,
+            snoozeCount = 0,
+            followUpCount = 0,
+            lastProofNote = null,
+            streakCount = restoredStreak,
+            bestStreak = restoredBestStreak,
+            proofPhotoPath = null,
+            spawnedNextId = null,
+            preCompleteStreakCount = null,
+            preCompleteBestStreak = null
+        )
+        return ReopenPlan(reopened = reopened, removedSpawnedId = removedSpawnedId)
+    }
+
+    private fun isUntouchedSpawnedOccurrence(
+        candidate: Reminder,
+        completedParent: Reminder
+    ): Boolean {
+        return !candidate.isCompleted &&
+            candidate.snoozeCount == 0 &&
+            candidate.followUpCount == 0 &&
+            candidate.escalationStage == 0 &&
+            candidate.microSteps.none { it.done } &&
+            candidate.title == completedParent.title &&
+            candidate.note == completedParent.note &&
+            candidate.repeatRule == completedParent.repeatRule &&
+            candidate.customDays == completedParent.customDays &&
+            candidate.repeatIntervalValue == completedParent.repeatIntervalValue &&
+            candidate.repeatIntervalUnit == completedParent.repeatIntervalUnit &&
+            candidate.urgency == completedParent.urgency &&
+            candidate.proofType == completedParent.proofType
+    }
+
     fun isInQuietHours(dateTime: ZonedDateTime, settings: NudgeSettings): Boolean {
         if (!settings.quietHoursEnabled) return false
         val start = LocalTime.of(

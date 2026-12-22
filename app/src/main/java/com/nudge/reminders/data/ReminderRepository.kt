@@ -144,18 +144,6 @@ class ReminderRepository private constructor(context: Context) {
                 current.bestStreak
             }
 
-            val completed = current.copy(
-                isCompleted = true,
-                completedAtMillis = now,
-                escalationStage = 0,
-                followUpCount = 0,
-                lastProofNote = proofNote,
-                streakCount = nextStreak,
-                bestStreak = nextBest,
-                proofPhotoPath = normalizedProofPhotoPath
-            )
-            val mutable = _reminders.value.map { if (it.id == id) completed else it }.toMutableList()
-
             val anchored = withAnchorPopulated(current)
             val nextTrigger = EscalationEngine.nextRecurrenceMillis(
                 currentTriggerMillis = current.triggerAtMillis,
@@ -195,10 +183,31 @@ class ReminderRepository private constructor(context: Context) {
                     createdAtMillis = now,
                     streakCount = nextStreak,
                     bestStreak = nextBest,
-                    proofPhotoPath = null
-                ).also { mutable.add(it) }
+                    proofPhotoPath = null,
+                    spawnedNextId = null,
+                    preCompleteStreakCount = null,
+                    preCompleteBestStreak = null
+                )
             } else {
                 null
+            }
+
+            val completed = current.copy(
+                isCompleted = true,
+                completedAtMillis = now,
+                escalationStage = 0,
+                followUpCount = 0,
+                lastProofNote = proofNote,
+                streakCount = nextStreak,
+                bestStreak = nextBest,
+                proofPhotoPath = normalizedProofPhotoPath,
+                spawnedNextId = nextReminder?.id,
+                preCompleteStreakCount = current.streakCount,
+                preCompleteBestStreak = current.bestStreak
+            )
+            val mutable = _reminders.value.map { if (it.id == id) completed else it }.toMutableList()
+            if (nextReminder != null) {
+                mutable.add(nextReminder)
             }
 
             commitLocked(sortReminders(mutable))
@@ -206,52 +215,38 @@ class ReminderRepository private constructor(context: Context) {
         }
     }
 
+    data class ReopenResult(
+        val reopened: Reminder,
+        val removedSpawnedId: String? = null
+    )
+
     /**
-     * Safely reopens a completed reminder. If the reminder was recurring and an active occurrence
-     * with the same title and repeatRule already exists, clears repeatRule to RepeatRule.NONE on
-     * the reopened item so it never spawns duplicate infinite recurring chains.
+     * Safely reopens a completed reminder. If the completion auto-spawned an untouched next
+     * recurring occurrence, removes that extra upcoming copy and restores the original repeating
+     * reminder with its previous streak (just like Undo). Otherwise, if an active recurring sibling
+     * already exists, clears repeatRule to RepeatRule.NONE on the reopened item so it never spawns
+     * duplicate infinite recurring chains.
      */
-    fun reopen(id: String): Reminder? {
+    fun reopen(id: String): ReopenResult? {
         ensureMigratedIfUnlocked()
         synchronized(lock) {
-            val current = _reminders.value.firstOrNull { it.id == id } ?: return null
-            if (!current.isCompleted) return null
+            val all = _reminders.value
+            val current = all.firstOrNull { it.id == id } ?: return null
+            val plan = EscalationEngine.planReopen(
+                target = current,
+                allReminders = all,
+                nowMillis = System.currentTimeMillis()
+            ) ?: return null
 
-            val hasActiveRecurringSibling = current.repeatRule != RepeatRule.NONE &&
-                _reminders.value.any { other ->
-                    other.id != current.id &&
-                        !other.isCompleted &&
-                        other.repeatRule == current.repeatRule &&
-                        other.title.equals(current.title, ignoreCase = true)
-                }
-
-            val (rolledBackStreak, rolledBackBestStreak) = EscalationEngine.rollbackStreakOnReopen(
-                currentStreak = current.streakCount,
-                currentBestStreak = current.bestStreak,
-                repeatRule = current.repeatRule,
-                hasActiveRecurringSibling = hasActiveRecurringSibling
+            val reopened = withAnchorPopulated(plan.reopened, existing = current)
+            val updatedList = all
+                .filterNot { it.id == plan.removedSpawnedId }
+                .map { if (it.id == id) reopened else it }
+            commitLocked(sortReminders(updatedList))
+            return ReopenResult(
+                reopened = reopened,
+                removedSpawnedId = plan.removedSpawnedId
             )
-            val newTrigger = maxOf(current.triggerAtMillis, System.currentTimeMillis() + 30 * 60_000L)
-            val reopened = withAnchorPopulated(
-                current.copy(
-                    isCompleted = false,
-                    completedAtMillis = null,
-                    triggerAtMillis = newTrigger,
-                    repeatRule = if (hasActiveRecurringSibling) RepeatRule.NONE else current.repeatRule,
-                    customDays = if (hasActiveRecurringSibling) emptySet() else current.customDays,
-                    escalationStage = 0,
-                    snoozeCount = 0,
-                    followUpCount = 0,
-                    lastProofNote = null,
-                    streakCount = rolledBackStreak,
-                    bestStreak = rolledBackBestStreak,
-                    proofPhotoPath = null
-                ),
-                existing = current
-            )
-            val list = sortReminders(_reminders.value.map { if (it.id == id) reopened else it })
-            commitLocked(list)
-            return reopened
         }
     }
 
@@ -641,6 +636,9 @@ class ReminderRepository private constructor(context: Context) {
             val photoPath = r.proofPhotoPath?.takeIf { it.isNotBlank() }
             if (photoPath != null) put("proofPhotoPath", photoPath) else put("proofPhotoPath", JSONObject.NULL)
         }
+        if (r.spawnedNextId != null) put("spawnedNextId", r.spawnedNextId) else put("spawnedNextId", JSONObject.NULL)
+        if (r.preCompleteStreakCount != null) put("preCompleteStreakCount", r.preCompleteStreakCount) else put("preCompleteStreakCount", JSONObject.NULL)
+        if (r.preCompleteBestStreak != null) put("preCompleteBestStreak", r.preCompleteBestStreak) else put("preCompleteBestStreak", JSONObject.NULL)
         val customDaysArray = JSONArray()
         r.customDays.filter { it in 1..7 }.sorted().forEach { customDaysArray.put(it) }
         put("customDays", customDaysArray)
@@ -701,6 +699,21 @@ class ReminderRepository private constructor(context: Context) {
         } else {
             o.optString("proofPhotoPath").takeIf { it.isNotBlank() }
         }
+        val spawnedNextId = if (o.isNull("spawnedNextId")) {
+            null
+        } else {
+            o.optString("spawnedNextId").takeIf { it.isNotBlank() }
+        }
+        val preCompleteStreakCount = if (o.isNull("preCompleteStreakCount")) {
+            null
+        } else {
+            o.optInt("preCompleteStreakCount", -1).takeIf { it >= 0 }
+        }
+        val preCompleteBestStreak = if (o.isNull("preCompleteBestStreak")) {
+            null
+        } else {
+            o.optInt("preCompleteBestStreak", -1).takeIf { it >= 0 }
+        }
         val repeatRule = enumValueOrDefault(o.optString("repeatRule"), RepeatRule.NONE)
         val repeatIntervalValue = o.optInt("repeatIntervalValue", RepeatIntervalDefaults.DEFAULT_VALUE)
             .coerceIn(RepeatIntervalDefaults.MIN_VALUE, RepeatIntervalDefaults.MAX_VALUE)
@@ -734,7 +747,10 @@ class ReminderRepository private constructor(context: Context) {
             repeatIntervalUnit = repeatIntervalUnit,
             streakCount = streakCount,
             bestStreak = bestStreak,
-            proofPhotoPath = proofPhotoPath
+            proofPhotoPath = proofPhotoPath,
+            spawnedNextId = spawnedNextId,
+            preCompleteStreakCount = preCompleteStreakCount,
+            preCompleteBestStreak = preCompleteBestStreak
         )
     }
 

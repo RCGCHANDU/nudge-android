@@ -815,4 +815,185 @@ class EscalationEngineTest {
         // Non-repeating reminder stays at 0
         assertEquals(0 to 0, EscalationEngine.rollbackStreakOnReopen(0, 0, RepeatRule.NONE, hasActiveRecurringSibling = false))
     }
+
+    @Test
+    fun planReopenRemovesUntouchedSpawnedNextAndRestoresOriginalRecurringReminder() {
+        val now = ZonedDateTime.of(2026, 12, 22, 21, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val originalTrigger = ZonedDateTime.of(2026, 12, 27, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextTrigger = ZonedDateTime.of(2027, 1, 3, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val completed = Reminder(
+            id = "orig-1",
+            title = "Take vitamin D",
+            triggerAtMillis = originalTrigger,
+            repeatRule = RepeatRule.WEEKLY,
+            isCompleted = true,
+            completedAtMillis = now - 5_000L,
+            streakCount = 1,
+            bestStreak = 1,
+            spawnedNextId = "spawn-2",
+            preCompleteStreakCount = 0,
+            preCompleteBestStreak = 0
+        )
+        val spawned = Reminder(
+            id = "spawn-2",
+            title = "Take vitamin D",
+            triggerAtMillis = nextTrigger,
+            repeatRule = RepeatRule.WEEKLY,
+            isCompleted = false,
+            createdAtMillis = now - 5_000L,
+            streakCount = 1,
+            bestStreak = 1
+        )
+
+        val plan = EscalationEngine.planReopen(completed, listOf(completed, spawned), nowMillis = now)!!
+        assertEquals("spawn-2", plan.removedSpawnedId)
+        assertFalse(plan.reopened.isCompleted)
+        assertNull(plan.reopened.completedAtMillis)
+        assertEquals(RepeatRule.WEEKLY, plan.reopened.repeatRule)
+        assertEquals(originalTrigger, plan.reopened.triggerAtMillis)
+        assertEquals(0, plan.reopened.streakCount)
+        assertEquals(0, plan.reopened.bestStreak)
+        assertNull(plan.reopened.spawnedNextId)
+        assertNull(plan.reopened.preCompleteStreakCount)
+        assertNull(plan.reopened.preCompleteBestStreak)
+    }
+
+    @Test
+    fun planReopenRestoresExactPreCompleteStreakEvenAfterOverdueReset() {
+        val now = ZonedDateTime.of(2026, 12, 25, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val pastTrigger = ZonedDateTime.of(2026, 12, 21, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextTrigger = ZonedDateTime.of(2026, 12, 26, 8, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val completed = Reminder(
+            id = "daily-1",
+            title = "Stretch",
+            triggerAtMillis = pastTrigger,
+            repeatRule = RepeatRule.DAILY,
+            isCompleted = true,
+            completedAtMillis = now - 2_000L,
+            streakCount = 1,
+            bestStreak = 5,
+            spawnedNextId = "daily-2",
+            preCompleteStreakCount = 5,
+            preCompleteBestStreak = 5
+        )
+        val spawned = Reminder(
+            id = "daily-2",
+            title = "Stretch",
+            triggerAtMillis = nextTrigger,
+            repeatRule = RepeatRule.DAILY,
+            isCompleted = false,
+            createdAtMillis = now - 2_000L,
+            streakCount = 1,
+            bestStreak = 5
+        )
+
+        val plan = EscalationEngine.planReopen(completed, listOf(completed, spawned), nowMillis = now)!!
+        assertEquals("daily-2", plan.removedSpawnedId)
+        assertEquals(RepeatRule.DAILY, plan.reopened.repeatRule)
+        assertEquals(5, plan.reopened.streakCount)
+        assertEquals(5, plan.reopened.bestStreak)
+        // Past trigger bumps forward 30m so it doesn't fire immediately
+        assertEquals(now + 30 * 60_000L, plan.reopened.triggerAtMillis)
+    }
+
+    @Test
+    fun planReopenMatchesLegacyCompletedReminderWithoutSpawnedNextIdByTimestamp() {
+        val completedAt = ZonedDateTime.of(2026, 12, 22, 20, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val now = completedAt + 60_000L
+        val originalTrigger = ZonedDateTime.of(2026, 12, 23, 19, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextTrigger = ZonedDateTime.of(2026, 12, 24, 19, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val legacyCompleted = Reminder(
+            id = "legacy-1",
+            title = "Protein shake",
+            triggerAtMillis = originalTrigger,
+            repeatRule = RepeatRule.DAILY,
+            isCompleted = true,
+            completedAtMillis = completedAt,
+            streakCount = 1,
+            bestStreak = 1,
+            spawnedNextId = null,
+            preCompleteStreakCount = null,
+            preCompleteBestStreak = null
+        )
+        val legacySpawned = Reminder(
+            id = "legacy-2",
+            title = "Protein shake",
+            triggerAtMillis = nextTrigger,
+            repeatRule = RepeatRule.DAILY,
+            isCompleted = false,
+            createdAtMillis = completedAt,
+            streakCount = 1,
+            bestStreak = 1
+        )
+
+        val plan = EscalationEngine.planReopen(legacyCompleted, listOf(legacyCompleted, legacySpawned), nowMillis = now)!!
+        assertEquals("legacy-2", plan.removedSpawnedId)
+        assertEquals(RepeatRule.DAILY, plan.reopened.repeatRule)
+        assertEquals(0, plan.reopened.streakCount)
+        assertEquals(0, plan.reopened.bestStreak)
+    }
+
+    @Test
+    fun planReopenPreservesTouchedOrCompletedSpawnedOccurrenceAndPreventsDuplicateChain() {
+        val now = ZonedDateTime.of(2026, 12, 22, 21, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val originalTrigger = ZonedDateTime.of(2026, 12, 23, 19, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val nextTrigger = ZonedDateTime.of(2026, 12, 24, 19, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val completed = Reminder(
+            id = "c-1",
+            title = "Drink water",
+            triggerAtMillis = originalTrigger,
+            repeatRule = RepeatRule.CUSTOM_INTERVAL,
+            repeatIntervalValue = 3,
+            repeatIntervalUnit = RepeatIntervalUnit.HOURS,
+            isCompleted = true,
+            completedAtMillis = now - 5_000L,
+            streakCount = 2,
+            bestStreak = 2,
+            spawnedNextId = "c-2",
+            preCompleteStreakCount = 1,
+            preCompleteBestStreak = 1
+        )
+
+        // If spawned next was snoozed by the user, do NOT remove it; reopen as one-off (NONE, streak 0)
+        val snoozedSpawned = Reminder(
+            id = "c-2",
+            title = "Drink water",
+            triggerAtMillis = nextTrigger,
+            repeatRule = RepeatRule.CUSTOM_INTERVAL,
+            repeatIntervalValue = 3,
+            repeatIntervalUnit = RepeatIntervalUnit.HOURS,
+            isCompleted = false,
+            snoozeCount = 1,
+            createdAtMillis = now - 5_000L,
+            streakCount = 2,
+            bestStreak = 2
+        )
+        val planSnoozed = EscalationEngine.planReopen(completed, listOf(completed, snoozedSpawned), nowMillis = now)!!
+        assertNull(planSnoozed.removedSpawnedId)
+        assertEquals(RepeatRule.NONE, planSnoozed.reopened.repeatRule)
+        assertEquals(0, planSnoozed.reopened.streakCount)
+
+        // If spawned next was edited (note changed), do NOT remove it
+        val editedSpawned = snoozedSpawned.copy(snoozeCount = 0, note = "Add electrolytes")
+        val planEdited = EscalationEngine.planReopen(completed, listOf(completed, editedSpawned), nowMillis = now)!!
+        assertNull(planEdited.removedSpawnedId)
+        assertEquals(RepeatRule.NONE, planEdited.reopened.repeatRule)
+        assertEquals(0, planEdited.reopened.streakCount)
+
+        // If spawned next was already completed AND a third occurrence is active, do NOT remove either
+        val completedSpawned = snoozedSpawned.copy(snoozeCount = 0, isCompleted = true, completedAtMillis = now - 1_000L)
+        val activeThird = snoozedSpawned.copy(id = "c-3", snoozeCount = 0, streakCount = 3, bestStreak = 3)
+        val planChain = EscalationEngine.planReopen(
+            completed,
+            listOf(completed, completedSpawned, activeThird),
+            nowMillis = now
+        )!!
+        assertNull(planChain.removedSpawnedId)
+        assertEquals(RepeatRule.NONE, planChain.reopened.repeatRule)
+        assertEquals(0, planChain.reopened.streakCount)
+    }
 }

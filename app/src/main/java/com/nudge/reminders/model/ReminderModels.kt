@@ -114,7 +114,10 @@ data class Reminder(
     val repeatIntervalUnit: RepeatIntervalUnit = RepeatIntervalDefaults.DEFAULT_UNIT,
     val streakCount: Int = 0,
     val bestStreak: Int = 0,
-    val proofPhotoPath: String? = null
+    val proofPhotoPath: String? = null,
+    val spawnedNextId: String? = null,
+    val preCompleteStreakCount: Int? = null,
+    val preCompleteBestStreak: Int? = null
 ) {
     fun anchorLocalTime(): LocalTime? {
         val h = anchorHour ?: return null
